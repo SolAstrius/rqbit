@@ -373,12 +373,41 @@ impl TorrentStateLive {
                         let low_water = max - max / 10;
                         let evicted = state.peers.reap_idle_peers(low_water);
                         if evicted > 0 {
-                            debug!(evicted, retained = state.peers.states.len(), "reaped idle peers");
+                            debug!(
+                                evicted,
+                                retained = state.peers.states.len(),
+                                "reaped idle peers"
+                            );
                         }
                     }
                 }
             },
         );
+        // BEP 19 web seeds. One task per mirror, each taking part in piece reservation through
+        // a synthetic peer handle. They cost nothing when the torrent declares none, which is
+        // almost all of them.
+        if !state.shared.webseeds.is_empty() {
+            match state.shared.session.upgrade() {
+                Some(session) => {
+                    let client = session.reqwest_client().clone();
+                    for (idx, url) in state.shared.webseeds.iter().enumerate() {
+                        let who = crate::webseed::synthetic_handle(idx);
+                        state.spawn(
+                            debug_span!(parent: state.shared.span.clone(), "webseed", %url),
+                            format!("[{}]webseed[{idx}]", state.shared.id),
+                            crate::webseed::task_webseed(
+                                state.clone(),
+                                client.clone(),
+                                url.to_string(),
+                                who,
+                            ),
+                        );
+                    }
+                }
+                None => debug!("session is gone, not starting web seeds"),
+            }
+        }
+
         Ok(state)
     }
 
@@ -735,6 +764,185 @@ impl TorrentStateLive {
     pub fn peer_id(&self) -> Id20 {
         self.shared.peer_id
     }
+    // ---------------------------------------------------------------- web seeds (BEP 19)
+    //
+    // A web seed is not a peer: there is no connection, no choking, no bitfield, and nothing to
+    // disconnect. What it does share with a peer is the piece bookkeeping, so it takes part in
+    // that through a synthetic PeerHandle and these two entry points, rather than through a
+    // parallel accounting path that could drift out of step with the peer one.
+
+    /// Reserve a piece for a web seed to fetch.
+    ///
+    /// Unlike a peer, a web seed never steals: `can_steal` is false. A web seed has the whole
+    /// torrent by definition, so it would always look like the better owner and would spend its
+    /// time taking work away from peers that were already most of the way through a piece.
+    pub(crate) fn webseed_acquire_piece(
+        &self,
+        who: PeerHandle,
+    ) -> anyhow::Result<Option<ValidPieceIndex>> {
+        let mut g = self.lock_write("webseed_acquire_piece");
+        let TorrentStateLocked {
+            pieces,
+            file_priorities,
+            ..
+        } = &mut **g;
+        let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
+        let result = pieces.acquire_piece(AcquireRequest {
+            peer: who,
+            peer_avg_time: None,
+            priority_pieces: self.streams.iter_next_pieces(&self.lengths),
+            file_priorities,
+            file_infos: &self.metadata.file_infos,
+            peer_has_piece: |_| true,
+            can_steal: |_| false,
+        });
+        Ok(match result {
+            AcquireResult::Reserved(piece) => Some(piece),
+            // Unreachable with can_steal = false, but returning the piece would leave the
+            // victim's accounting un-notified, so decline it rather than assume.
+            AcquireResult::Stolen { .. } => None,
+            AcquireResult::NoneAvailable => None,
+        })
+    }
+
+    /// Give back a piece a web seed reserved but could not fetch.
+    pub(crate) fn webseed_release(&self, who: PeerHandle) {
+        let mut g = self.lock_write("webseed_release");
+        if let Some(pieces) = g.pieces.as_mut() {
+            pieces.release_pieces_owned_by(who);
+        }
+        drop(g);
+        self.new_pieces_notify.notify_waiters();
+    }
+
+    /// Store a fully assembled piece fetched from a web seed.
+    ///
+    /// Returns whether the piece was stored and passed its checksum. A `false` return is not an
+    /// error: the piece may have been completed by a peer while the HTTP request was in flight,
+    /// which is expected and common when a torrent has both.
+    pub(crate) fn webseed_store_piece(
+        &self,
+        who: PeerHandle,
+        piece_index: ValidPieceIndex,
+        data: &[u8],
+    ) -> anyhow::Result<bool> {
+        // Hold the per-piece lock for the whole write, and confirm the piece is still ours
+        // before starting - exactly as the peer path does. Without this a peer that stole the
+        // piece mid-flight could be checksumming it while we overwrite the bytes underneath.
+        let ppl_guard = {
+            let g = self.lock_read("webseed_check_steal");
+            let ppl = self
+                .per_piece_locks
+                .get(piece_index.get_usize())
+                .map(|l| l.read());
+            match g.get_pieces()?.get_inflight(piece_index) {
+                Some(inflight) if inflight.peer == who => {}
+                Some(inflight) => {
+                    debug!(piece = piece_index.get(), stolen_by = %inflight.peer, "web seed piece was stolen, dropping");
+                    return Ok(false);
+                }
+                None => {
+                    debug!(
+                        piece = piece_index.get(),
+                        "web seed piece completed elsewhere, dropping"
+                    );
+                    return Ok(false);
+                }
+            };
+            ppl
+        };
+
+        let mut completed = false;
+        for chunk_info in self.lengths.iter_chunk_infos(piece_index) {
+            let start = chunk_info.offset as usize;
+            let end = start + chunk_info.size as usize;
+            let block = data
+                .get(start..end)
+                .context("bug: web seed buffer shorter than the piece")?;
+            let piece = Piece::from_data(piece_index.get(), chunk_info.offset, block);
+
+            self.file_ops()
+                .write_chunk(who, &piece, &chunk_info)
+                .context("error writing web seed chunk to disk")?;
+
+            let mut g = self.lock_write("webseed_mark_chunk_downloaded");
+            match g.get_pieces_mut()?.mark_chunk_downloaded(&piece) {
+                Some(ChunkMarkingResult::Completed) => completed = true,
+                Some(ChunkMarkingResult::PreviouslyCompleted) => return Ok(false),
+                Some(ChunkMarkingResult::NotCompleted) => {}
+                None => anyhow::bail!("bug: web seed produced a chunk that maps nowhere"),
+            }
+        }
+        drop(ppl_guard);
+
+        if !completed {
+            anyhow::bail!("bug: wrote every chunk of a web seed piece but it is not complete");
+        }
+
+        let download_time = self
+            .lock_write("webseed_take_inflight")
+            .get_pieces_mut()?
+            .take_inflight(piece_index)
+            .unwrap_or_default();
+
+        if !self
+            .file_ops()
+            .check_piece(piece_index)
+            .with_context(|| format!("error checking web seed piece={piece_index}"))?
+        {
+            self.lock_write("webseed_mark_piece_broken")
+                .get_pieces_mut()?
+                .mark_piece_hash_failed(piece_index);
+            self.new_pieces_notify.notify_waiters();
+            return Ok(false);
+        }
+
+        self.lock_write("webseed_mark_piece_downloaded")
+            .get_pieces_mut()?
+            .mark_piece_hash_ok(piece_index);
+
+        let piece_len = self.lengths.piece_length(piece_index) as u64;
+        self.stats
+            .downloaded_and_checked_bytes
+            .fetch_add(piece_len, Ordering::Release);
+        self.stats
+            .downloaded_and_checked_pieces
+            .fetch_add(1, Ordering::Release);
+        self.stats
+            .have_bytes
+            .fetch_add(piece_len, Ordering::Relaxed);
+        #[allow(clippy::cast_possible_truncation)]
+        self.stats
+            .total_piece_download_ms
+            .fetch_add(download_time.as_millis() as u64, Ordering::Relaxed);
+
+        self.on_piece_completed(piece_index)?;
+        self.transmit_haves(piece_index);
+        Ok(true)
+    }
+
+    /// Count bytes a web seed pulled over HTTP, so they show up in the download speed the same
+    /// way peer traffic does.
+    pub(crate) fn webseed_count_fetched(&self, bytes: u64) {
+        self.stats.fetched_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.session_stats
+            .counters
+            .fetched_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn webseed_lengths(&self) -> &Lengths {
+        &self.lengths
+    }
+
+    pub(crate) fn webseed_metadata(&self) -> &Arc<TorrentMetadata> {
+        &self.metadata
+    }
+
+    pub(crate) fn webseed_wait_for_work(&self) -> impl std::future::Future<Output = ()> + '_ {
+        self.new_pieces_notify.notified()
+    }
+
     pub(crate) fn file_ops(&self) -> FileOps<'_> {
         FileOps::new(&self.metadata.info, &*self.files, &self.metadata.file_infos)
     }

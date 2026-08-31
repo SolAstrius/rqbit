@@ -5,15 +5,26 @@
 //! decade-old archive dumps with one dying seed, where the data is still sitting on somebody's
 //! HTTP server.
 //!
-//! This module holds the parts that are pure functions of the metadata - which URL a given file
-//! lives at, and which byte ranges of which files a given piece is made of. The fetcher that
-//! drives them is a separate change; these are the pieces worth getting right on their own, since
-//! a wrong URL or a wrong range is silent corruption rather than a visible failure.
-#![allow(dead_code)] // Until the fetcher lands.
+//! A web seed takes part in the normal piece bookkeeping through a synthetic peer handle, so a
+//! torrent with both peers and a mirror shares the work between them without a second accounting
+//! path that could drift out of step. What it does not have is a connection, choking, or a
+//! bitfield: it has everything, always, and is asked for one piece at a time.
 
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+use anyhow::Context;
 use librqbit_core::lengths::ValidPieceIndex;
+use tracing::{debug, trace, warn};
 
-use crate::type_aliases::FileInfos;
+use crate::{torrent_state::live::TorrentStateLive, type_aliases::FileInfos};
+
+/// Give up on a mirror after this many consecutive failures. A web seed is a bonus, not a
+/// dependency: if it is gone, the swarm is still there, and retrying forever just burns requests
+/// against someone else's server.
+const MAX_CONSECUTIVE_FAILURES: u32 = 8;
+
+/// Backoff after a failure, doubling up to this.
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 /// A contiguous byte range of one file that a piece is partly made of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +113,201 @@ pub fn piece_ranges(file_infos: &FileInfos, piece_start: u64, piece_len: u64) ->
 /// The absolute offset of a piece within the torrent.
 pub fn piece_absolute_offset(piece: ValidPieceIndex, default_piece_length: u32) -> u64 {
     piece.get() as u64 * default_piece_length as u64
+}
+
+/// Synthesise a peer handle for the Nth web seed of a torrent.
+///
+/// Piece reservation is keyed by `SocketAddr`, so a web seed needs one even though it never
+/// connects to anything. These come from the IPv6 documentation range (RFC 3849), which is
+/// guaranteed never to appear as a real peer.
+pub fn synthetic_handle(index: usize) -> SocketAddr {
+    use std::net::{Ipv6Addr, SocketAddrV6};
+    let addr = Ipv6Addr::new(
+        0x2001,
+        0x0db8,
+        0,
+        0,
+        0,
+        0,
+        0,
+        u16::try_from(index).unwrap_or(u16::MAX),
+    );
+    SocketAddr::V6(SocketAddrV6::new(addr, 0, 0, 0))
+}
+
+/// Fetch one piece from a mirror, assembling it from one range request per file it spans.
+async fn fetch_piece(
+    state: &Arc<TorrentStateLive>,
+    client: &reqwest::Client,
+    urls: &[String],
+    piece: ValidPieceIndex,
+) -> anyhow::Result<Vec<u8>> {
+    let lengths = state.webseed_lengths();
+    let file_infos = &state.webseed_metadata().file_infos;
+    let piece_len = lengths.piece_length(piece) as u64;
+    let piece_start = piece_absolute_offset(piece, lengths.default_piece_length());
+
+    let mut buf = vec![0u8; usize::try_from(piece_len).context("piece too large for this arch")?];
+    let mut written = 0usize;
+
+    for range in piece_ranges(file_infos, piece_start, piece_len) {
+        let len = usize::try_from(range.len).context("range too large for this arch")?;
+        let fi = file_infos
+            .get(range.file_index)
+            .context("bug: file index out of range")?;
+
+        // Padding files (BEP 47) exist only to align what follows. They are not served over
+        // HTTP, and their content is defined to be zeroes - which the buffer already holds.
+        if fi.attrs.padding {
+            written += len;
+            continue;
+        }
+
+        let url = urls
+            .get(range.file_index)
+            .context("bug: no url for file index")?;
+        let last = range.offset + range.len - 1;
+        let resp = client
+            .get(url)
+            .header(
+                reqwest::header::RANGE,
+                format!("bytes={}-{last}", range.offset),
+            )
+            .send()
+            .await
+            .with_context(|| format!("error requesting {url}"))?;
+
+        let whole_file = range.offset == 0 && range.len == fi.len;
+        match resp.status() {
+            reqwest::StatusCode::PARTIAL_CONTENT => {}
+            // A 200 means the server ignored the Range header and is sending the whole file.
+            // That is only usable when the whole file is what we wanted; otherwise accepting it
+            // would write the head of the file into the middle of a piece.
+            reqwest::StatusCode::OK if whole_file => {}
+            other => anyhow::bail!("{url}: expected 206, got {other}"),
+        }
+
+        let bytes = resp
+            .bytes()
+            .await
+            .with_context(|| format!("error reading body from {url}"))?;
+        if bytes.len() != len {
+            anyhow::bail!(
+                "{url}: asked for {len} bytes at {}, got {}",
+                range.offset,
+                bytes.len()
+            );
+        }
+        buf[written..written + len].copy_from_slice(&bytes);
+        written += len;
+    }
+
+    if written != buf.len() {
+        anyhow::bail!("assembled {written} bytes for a {} byte piece", buf.len());
+    }
+    Ok(buf)
+}
+
+/// Drive one mirror for the lifetime of the torrent.
+pub(crate) async fn task_webseed(
+    state: Arc<TorrentStateLive>,
+    client: reqwest::Client,
+    base: String,
+    who: SocketAddr,
+) -> crate::Result<()> {
+    // The URL of every file, computed once. Note these use the names the torrent DECLARES, not
+    // the possibly-shortened names on disk: the mirror serves what the torrent says it has.
+    let (urls, name) = {
+        let metadata = state.webseed_metadata();
+        let info = metadata.info.info();
+        let multi_file = info.files.is_some();
+        let name = info
+            .name
+            .as_ref()
+            .map(|n| String::from_utf8_lossy(n.as_ref()).into_owned())
+            .unwrap_or_default();
+        let urls = metadata
+            .info
+            .iter_file_details()
+            .map(|d| file_url(&base, &name, multi_file, &d.filename.to_vec()))
+            .collect::<Vec<_>>();
+        (urls, name)
+    };
+    debug!(%base, files = urls.len(), name, "web seed started");
+
+    let mut failures = 0u32;
+    let mut backoff = Duration::from_secs(1);
+
+    loop {
+        if state.is_finished() {
+            debug!(%base, "torrent finished, web seed stopping");
+            return Ok(());
+        }
+
+        let piece = match state.webseed_acquire_piece(who) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                // Nothing to do: either everything needed is in flight elsewhere, or we are
+                // done. Wait to be woken rather than spinning.
+                tokio::select! {
+                    _ = state.webseed_wait_for_work() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+                continue;
+            }
+            Err(e) => {
+                debug!(%base, "web seed cannot acquire pieces, stopping: {e:#}");
+                return Ok(());
+            }
+        };
+
+        let result = fetch_piece(&state, &client, &urls, piece).await;
+        let data = match result {
+            Ok(d) => d,
+            Err(e) => {
+                state.webseed_release(who);
+                failures += 1;
+                warn!(%base, piece = piece.get(), failures, "web seed fetch failed: {e:#}");
+                if failures >= MAX_CONSECUTIVE_FAILURES {
+                    warn!(%base, "web seed failed {failures} times in a row, giving up on it");
+                    return Ok(());
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                continue;
+            }
+        };
+
+        state.webseed_count_fetched(data.len() as u64);
+
+        let stored = {
+            let state = state.clone();
+            state
+                .shared
+                .spawner
+                .block_in_place_with_semaphore(|| state.webseed_store_piece(who, piece, &data))
+                .await
+        };
+
+        match stored {
+            Ok(true) => {
+                trace!(%base, piece = piece.get(), "web seed piece stored");
+                failures = 0;
+                backoff = Duration::from_secs(1);
+            }
+            // Not ours any more, or it failed its checksum. Either way the piece is back in the
+            // pool; a checksum failure is the mirror's fault, so it counts against it.
+            Ok(false) => {}
+            Err(e) => {
+                state.webseed_release(who);
+                failures += 1;
+                warn!(%base, piece = piece.get(), "error storing web seed piece: {e:#}");
+                if failures >= MAX_CONSECUTIVE_FAILURES {
+                    return Ok(());
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

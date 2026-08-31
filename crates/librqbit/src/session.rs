@@ -298,6 +298,10 @@ pub struct AddTorrentOptions {
     #[serde(default)]
     pub ratelimits: LimitsConfig,
 
+    /// Extra BEP 19 web seeds (HTTP mirrors) on top of any the torrent declares. Useful for
+    /// magnets, which carry no url-list.
+    pub webseeds: Option<Vec<String>>,
+
     /// Initial peers to start of with.
     pub initial_peers: Option<Vec<SocketAddr>>,
 
@@ -540,10 +544,17 @@ struct InternalAddResult {
     info_hash: Id20,
     metadata: Option<TorrentMetadata>,
     trackers: Vec<url::Url>,
+    webseeds: Vec<url::Url>,
     name: Option<String>,
 }
 
 impl Session {
+    /// The session's HTTP client. Proxy- and bind-device-aware, so anything using it (tracker
+    /// announces, web seeds) egresses the same way peer traffic does.
+    pub(crate) fn reqwest_client(&self) -> &reqwest::Client {
+        &self.reqwest_client
+    }
+
     /// Create a new session with default options.
     /// The passed in folder will be used as a default unless overridden per torrent.
     /// It will run a DHT server/client, a TCP listener and .
@@ -1338,6 +1349,8 @@ impl Session {
                             .filter_map(|t| url::Url::parse(&t).ok())
                             .collect(),
                         metadata: None,
+                        // Magnets have no url-list; a mirror can still be supplied explicitly.
+                        webseeds: Vec::new(),
                         name: magnet.name,
                     }
                 }
@@ -1385,6 +1398,23 @@ impl Session {
                         trackers: trackers
                             .iter()
                             .filter_map(|t| url::Url::parse(t).ok())
+                            .collect(),
+                        webseeds: torrent
+                            .meta
+                            .url_list
+                            .iter()
+                            .filter_map(|u| std::str::from_utf8(u.as_ref()).ok())
+                            .filter_map(|u| match url::Url::parse(u) {
+                                Ok(u) if matches!(u.scheme(), "http" | "https") => Some(u),
+                                Ok(u) => {
+                                    warn!(%u, "ignoring web seed with unsupported scheme");
+                                    None
+                                }
+                                Err(e) => {
+                                    warn!(url = u, "ignoring unparseable web seed: {e:#}");
+                                    None
+                                }
+                            })
                             .collect(),
                         name: None,
                     }
@@ -1449,8 +1479,13 @@ impl Session {
             info_hash,
             metadata,
             trackers,
+            mut webseeds,
             name,
         } = add_res;
+
+        if let Some(extra) = opts.webseeds.clone() {
+            webseeds.extend(extra.iter().filter_map(|u| url::Url::parse(u).ok()));
+        }
 
         let private = metadata.as_ref().is_some_and(|m| m.info.info().private);
 
@@ -1568,6 +1603,7 @@ impl Session {
                 span,
                 info_hash,
                 trackers: trackers.into_iter().collect(),
+                webseeds,
                 spawner: self.spawner.clone(),
                 peer_id: self.peer_id,
                 storage_factory,
