@@ -24,6 +24,7 @@ use librqbit_core::hash_id::Id20;
 use librqbit_core::lengths::Lengths;
 
 use librqbit_core::spawn_utils::spawn_with_cancel;
+use librqbit_core::torrent_metainfo::MAX_PATH_COMPONENT_BYTES;
 use librqbit_core::torrent_metainfo::ValidatedTorrentMetaV1Info;
 pub use live::*;
 use parking_lot::RwLock;
@@ -157,8 +158,24 @@ impl TorrentMetadata {
         let file_infos = info
             .iter_file_details_ext()
             .map(|fd| {
+                let relative_filename = fd.details.filename.to_pathbuf();
+                if fd
+                    .details
+                    .filename
+                    .iter_components()
+                    .any(|c| c.len() > MAX_PATH_COMPONENT_BYTES)
+                {
+                    // The torrent was almost certainly packed on Windows, where the limit is
+                    // 255 UTF-16 units rather than 255 bytes. Say so loudly - the file on disk
+                    // will not be named what the torrent says it is.
+                    warn!(
+                        declared = %fd.details.filename,
+                        on_disk = ?relative_filename,
+                        "filename exceeds the filesystem limit, truncating"
+                    );
+                }
                 Ok::<_, anyhow::Error>(FileInfo {
-                    relative_filename: fd.details.filename.to_pathbuf(),
+                    relative_filename,
                     offset_in_torrent: fd.offset,
                     piece_range: fd.pieces,
                     len: fd.details.len,

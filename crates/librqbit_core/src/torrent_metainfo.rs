@@ -85,7 +85,11 @@ impl<BufType> TorrentMetaV1<BufType> {
 pub struct TorrentMetaV1Info<BufType> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<BufType>,
-    #[serde(rename = "name.utf-8", default = "none", skip_serializing_if = "Option::is_none")] 
+    #[serde(
+        rename = "name.utf-8",
+        default = "none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub name_utf8: Option<BufType>,
     pub pieces: BufType,
     #[serde(rename = "piece length")]
@@ -114,6 +118,75 @@ pub struct TorrentMetaV1Info<BufType> {
 
     #[serde(skip_serializing_if = "is_false", default)]
     pub private: bool,
+}
+
+/// Maximum length of a single path component, in bytes.
+///
+/// ext4, XFS, btrfs, ZFS and APFS all cap a directory entry at 255 *bytes*. NTFS caps at 255
+/// UTF-16 code units, i.e. 255 *characters*, so a torrent packed on Windows can legally carry
+/// names that no Linux filesystem will accept: a 246-character Cyrillic title is 246 units on
+/// NTFS but 448 bytes in UTF-8. Creating such a file fails with ENAMETOOLONG, which aborts the
+/// whole torrent because files are allocated up front.
+pub const MAX_PATH_COMPONENT_BYTES: usize = 255;
+
+/// Longest extension worth preserving when truncating. Anything longer is treated as part of
+/// the name rather than a suffix.
+const MAX_PRESERVED_EXTENSION_BYTES: usize = 16;
+
+/// 64-bit FNV-1a. Used instead of [`std::hash::DefaultHasher`] because the output ends up in
+/// filenames on disk and so must stay stable across compiler and library versions.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Largest index <= max that falls on a UTF-8 character boundary.
+fn floor_char_boundary(s: &str, max: usize) -> usize {
+    if max >= s.len() {
+        return s.len();
+    }
+    let mut idx = max;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Shorten a single path component to fit [`MAX_PATH_COMPONENT_BYTES`], preserving the file
+/// extension and appending a short hash of the original so that two long names sharing a prefix
+/// do not collapse onto each other.
+///
+/// Components that already fit are returned untouched, so this is a no-op for every torrent that
+/// works today. The mapping is deterministic, so a truncated download resumes onto the same paths.
+pub fn truncate_path_component(component: &str) -> Cow<'_, str> {
+    if component.len() <= MAX_PATH_COMPONENT_BYTES {
+        return Cow::Borrowed(component);
+    }
+
+    let suffix = format!("~{:08x}", fnv1a(component.as_bytes()) as u32);
+
+    // Only treat a trailing ".foo" as an extension if it is short and looks like one.
+    let extension = component
+        .rfind('.')
+        .map(|dot| &component[dot..])
+        .filter(|ext| {
+            ext.len() > 1
+                && ext.len() <= MAX_PRESERVED_EXTENSION_BYTES
+                && !ext[1..].contains(|c: char| c.is_whitespace())
+        })
+        .unwrap_or("");
+
+    let stem = &component[..component.len() - extension.len()];
+    let budget = MAX_PATH_COMPONENT_BYTES - suffix.len() - extension.len();
+    let stem = &stem[..floor_char_boundary(stem, budget)];
+    // Trailing dots and spaces are legal here but hostile on Windows and in shells.
+    let stem = stem.trim_end_matches(['.', ' ']);
+
+    Cow::Owned(format!("{stem}{suffix}{extension}"))
 }
 
 #[derive(Clone, Copy)]
@@ -162,10 +235,13 @@ where
     }
 
     /// Convert path components into a PathBuf, for use with local FS.
+    ///
+    /// Components longer than the filesystem limit are truncated - see
+    /// [`truncate_path_component`].
     pub fn to_pathbuf(&self) -> PathBuf {
         let mut buf = PathBuf::new();
         for bit in self.iter_components() {
-            buf.push(&*bit)
+            buf.push(&*truncate_path_component(&bit))
         }
         buf
     }
@@ -435,7 +511,11 @@ const fn none<T>() -> Option<T> {
 pub struct TorrentMetaV1File<BufType> {
     pub length: u64,
     pub path: Vec<BufType>,
-    #[serde(rename = "path.utf-8", default = "none", skip_serializing_if = "Option::is_none")] 
+    #[serde(
+        rename = "path.utf-8",
+        default = "none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub path_utf8: Option<Vec<BufType>>,
 
     #[serde(default = "none", skip_serializing_if = "Option::is_none")]
@@ -583,6 +663,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_truncate_path_component_leaves_short_names_alone() {
+        for name in ["a.txt", "", "Язык и сознание.djvu", &"x".repeat(255)] {
+            assert!(matches!(
+                super::truncate_path_component(name),
+                std::borrow::Cow::Borrowed(_)
+            ));
+            assert_eq!(&*super::truncate_path_component(name), name);
+        }
+    }
+
+    #[test]
+    fn test_truncate_path_component_cyrillic() {
+        // 246 characters / 448 bytes: legal on NTFS, ENAMETOOLONG on ext4 and ZFS.
+        let name = "История минералогии, или Краткое изображение основания, приращения и                     усовершенствования оной науки, особливо в последнее двадцатилетие, с                     присовокуплением главного основания новейших систем по всем частям всеобщей                     минералогии (Теряев) (1819).djvu";
+        assert!(name.len() > super::MAX_PATH_COMPONENT_BYTES);
+
+        let out = super::truncate_path_component(name);
+        assert!(
+            out.len() <= super::MAX_PATH_COMPONENT_BYTES,
+            "{}",
+            out.len()
+        );
+        assert!(out.ends_with(".djvu"), "extension preserved: {out}");
+        assert!(out.starts_with("История минералогии"), "prefix kept: {out}");
+        // Deterministic across calls - resume depends on it.
+        assert_eq!(out, super::truncate_path_component(name));
+    }
+
+    #[test]
+    fn test_truncate_path_component_distinguishes_shared_prefixes() {
+        let prefix = "Ы".repeat(300);
+        let a = format!("{prefix}. Т. 1.djvu");
+        let b = format!("{prefix}. Т. 2.djvu");
+        let (a, b) = (
+            super::truncate_path_component(&a),
+            super::truncate_path_component(&b),
+        );
+        assert_ne!(a, b, "hash suffix must keep siblings distinct");
+        assert!(a.len() <= super::MAX_PATH_COMPONENT_BYTES);
+        assert!(b.len() <= super::MAX_PATH_COMPONENT_BYTES);
+    }
+
+    #[test]
+    fn test_truncate_path_component_no_extension() {
+        let name = "ф".repeat(400);
+        let out = super::truncate_path_component(&name);
+        assert!(out.len() <= super::MAX_PATH_COMPONENT_BYTES);
+        assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn test_truncate_path_component_long_extension_not_preserved() {
+        // A trailing dot-run that is not a plausible extension is treated as part of the name.
+        let name = format!("{}.{}", "я".repeat(300), "e".repeat(40));
+        let out = super::truncate_path_component(&name);
+        assert!(out.len() <= super::MAX_PATH_COMPONENT_BYTES);
     }
 
     #[test]
