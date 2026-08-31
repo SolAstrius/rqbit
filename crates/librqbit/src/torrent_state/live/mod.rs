@@ -817,15 +817,16 @@ impl TorrentStateLive {
 
     /// Store a fully assembled piece fetched from a web seed.
     ///
-    /// Returns whether the piece was stored and passed its checksum. A `false` return is not an
-    /// error: the piece may have been completed by a peer while the HTTP request was in flight,
-    /// which is expected and common when a torrent has both.
+    /// The outcome distinguishes "a peer got there first", which is expected and common on a
+    /// torrent with both peers and a mirror, from "the mirror served bytes that do not hash",
+    /// which should count against the mirror.
     pub(crate) fn webseed_store_piece(
         &self,
         who: PeerHandle,
         piece_index: ValidPieceIndex,
         data: &[u8],
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<crate::webseed::StoreOutcome> {
+        use crate::webseed::StoreOutcome;
         // Hold the per-piece lock for the whole write, and confirm the piece is still ours
         // before starting - exactly as the peer path does. Without this a peer that stole the
         // piece mid-flight could be checksumming it while we overwrite the bytes underneath.
@@ -839,14 +840,14 @@ impl TorrentStateLive {
                 Some(inflight) if inflight.peer == who => {}
                 Some(inflight) => {
                     debug!(piece = piece_index.get(), stolen_by = %inflight.peer, "web seed piece was stolen, dropping");
-                    return Ok(false);
+                    return Ok(StoreOutcome::Dropped);
                 }
                 None => {
                     debug!(
                         piece = piece_index.get(),
                         "web seed piece completed elsewhere, dropping"
                     );
-                    return Ok(false);
+                    return Ok(StoreOutcome::Dropped);
                 }
             };
             ppl
@@ -868,7 +869,9 @@ impl TorrentStateLive {
             let mut g = self.lock_write("webseed_mark_chunk_downloaded");
             match g.get_pieces_mut()?.mark_chunk_downloaded(&piece) {
                 Some(ChunkMarkingResult::Completed) => completed = true,
-                Some(ChunkMarkingResult::PreviouslyCompleted) => return Ok(false),
+                Some(ChunkMarkingResult::PreviouslyCompleted) => {
+                    return Ok(StoreOutcome::Dropped);
+                }
                 Some(ChunkMarkingResult::NotCompleted) => {}
                 None => anyhow::bail!("bug: web seed produced a chunk that maps nowhere"),
             }
@@ -894,7 +897,7 @@ impl TorrentStateLive {
                 .get_pieces_mut()?
                 .mark_piece_hash_failed(piece_index);
             self.new_pieces_notify.notify_waiters();
-            return Ok(false);
+            return Ok(StoreOutcome::HashFailed);
         }
 
         self.lock_write("webseed_mark_piece_downloaded")
@@ -918,7 +921,7 @@ impl TorrentStateLive {
 
         self.on_piece_completed(piece_index)?;
         self.transmit_haves(piece_index);
-        Ok(true)
+        Ok(StoreOutcome::Stored)
     }
 
     /// Count bytes a web seed pulled over HTTP, so they show up in the download speed the same

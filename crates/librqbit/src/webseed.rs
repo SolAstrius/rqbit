@@ -13,6 +13,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Context;
+use futures::StreamExt;
 use librqbit_core::lengths::ValidPieceIndex;
 use tracing::{debug, trace, warn};
 
@@ -25,6 +26,24 @@ const MAX_CONSECUTIVE_FAILURES: u32 = 8;
 
 /// Backoff after a failure, doubling up to this.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Ceiling on a single range request. reqwest has no default timeout, and a mirror that accepts
+/// the connection and then stalls would otherwise wedge this task forever: no bytes, no error,
+/// so the backoff never fires and the failure count never trips.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What happened to a piece handed to [`TorrentStateLive::webseed_store_piece`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoreOutcome {
+    /// Written and checksummed.
+    Stored,
+    /// The piece stopped being ours while the request was in flight - a peer stole it or
+    /// finished it first. Expected on a torrent that has both peers and a mirror, and not the
+    /// mirror's fault.
+    Dropped,
+    /// The bytes arrived but failed the piece checksum. This IS the mirror's fault.
+    HashFailed,
+}
 
 /// A contiguous byte range of one file that a piece is partly made of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +192,7 @@ async fn fetch_piece(
                 reqwest::header::RANGE,
                 format!("bytes={}-{last}", range.offset),
             )
+            .timeout(REQUEST_TIMEOUT)
             .send()
             .await
             .with_context(|| format!("error requesting {url}"))?;
@@ -187,18 +207,29 @@ async fn fetch_piece(
             other => anyhow::bail!("{url}: expected 206, got {other}"),
         }
 
-        let bytes = resp
-            .bytes()
-            .await
-            .with_context(|| format!("error reading body from {url}"))?;
-        if bytes.len() != len {
+        // Read into the piece buffer with a hard cap rather than resp.bytes(), which would
+        // buffer whatever the server decides to send before we get to check its length. A
+        // mirror that ignores the range and streams a 4 GiB ISO should cost us one error, not
+        // the process.
+        let mut stream = resp.bytes_stream();
+        let mut got = 0usize;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.with_context(|| format!("error reading body from {url}"))?;
+            if got + chunk.len() > len {
+                anyhow::bail!(
+                    "{url}: sent more than the {len} bytes asked for at {}",
+                    range.offset
+                );
+            }
+            buf[written + got..written + got + chunk.len()].copy_from_slice(&chunk);
+            got += chunk.len();
+        }
+        if got != len {
             anyhow::bail!(
-                "{url}: asked for {len} bytes at {}, got {}",
-                range.offset,
-                bytes.len()
+                "{url}: asked for {len} bytes at {}, got {got}",
+                range.offset
             );
         }
-        buf[written..written + len].copy_from_slice(&bytes);
         written += len;
     }
 
@@ -290,14 +321,30 @@ pub(crate) async fn task_webseed(
         };
 
         match stored {
-            Ok(true) => {
+            Ok(StoreOutcome::Stored) => {
                 trace!(%base, piece = piece.get(), "web seed piece stored");
                 failures = 0;
                 backoff = Duration::from_secs(1);
             }
-            // Not ours any more, or it failed its checksum. Either way the piece is back in the
-            // pool; a checksum failure is the mirror's fault, so it counts against it.
-            Ok(false) => {}
+            // A peer got there first. Nothing is wrong and nothing is held; the release is
+            // belt and braces for the narrow case where the piece was completed underneath us
+            // mid-write and our reservation outlived it.
+            Ok(StoreOutcome::Dropped) => {
+                state.webseed_release(who);
+            }
+            // Bytes that do not hash to the piece. Without counting this, a mirror serving
+            // corrupt data would be re-fetched forever at full speed: fetch, fail, requeue,
+            // fetch again, with no backoff and nothing in the log.
+            Ok(StoreOutcome::HashFailed) => {
+                failures += 1;
+                warn!(%base, piece = piece.get(), failures, "web seed served data that failed the checksum");
+                if failures >= MAX_CONSECUTIVE_FAILURES {
+                    warn!(%base, "web seed failed {failures} times in a row, giving up on it");
+                    return Ok(());
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
             Err(e) => {
                 state.webseed_release(who);
                 failures += 1;
