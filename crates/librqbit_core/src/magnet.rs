@@ -408,4 +408,76 @@ mod tests {
             Magnet::parse("magnet:?xt=urn:ed2k:31d6cfe0d16ae931b73c59d7e0c089c0&dn=x").is_err()
         );
     }
+
+    // Specimens collected from the wild rather than invented, so the parser is pinned against
+    // what people actually published rather than against my idea of the format.
+    //
+    // Note what is NOT here: a link carrying btih alongside ed2k/sha1/tiger. The two eras barely
+    // overlap - Shareaza-era links predate widespread btih, and BitTorrent indexes never had a
+    // reason to emit an ed2k hash - so the multi-network case the parser must tolerate is close
+    // to theoretical in practice. It still must not be fatal.
+
+    /// Shareaza wiki, "Magnet link". sha1 + tigertree + ed2k, no BitTorrent hash at all.
+    const WILD_SHAREAZA_TRIPLE: &str = "magnet:?xt=urn:sha1:M7NGH3VSANBU6GAGVSI76CN5HY6USUXC&xt=urn:tree:tiger:QOFYMEPCP5YCUDSRRTDSUC4H4C3YBOBQ22BSWPQ&xt=urn:ed2k:722f1b86bd1ed1d72389e5bfb4e7901a&dn=dicaprio%20-%20cyrille%20coppet.wma&xl=6069864";
+
+    /// Shareaza wiki, "Magnet URI scheme". bitprint + ed2khash - note ed2kHASH, a different
+    /// spelling from the ed2k above - plus an xs source we do not parse.
+    const WILD_SHAREAZA_BITPRINT: &str = "magnet:?xt=urn:bitprint:XZBS763P4HBFYVEMU5OXQ44XK32OMLIN.HGX3CO3BVF5AG2G34MVO3OHQLRSUF4VJXQNLQ7A&xt=urn:ed2khash:aa52fb210465bddd679d6853b491ccce&xl=6745696&dn=Shareaza_2.4.0.0.exe&xs=http%3A//195.123.7.32%3A6344/uri-res/N2R%3Furn%3Asha1%3AXZBS763P4HBFYVEMU5OXQ44XK32OMLIN";
+
+    /// ivan386/magnet-converter. Tigertree only, with a percent-encoded Cyrillic name.
+    const WILD_TIGER_ONLY: &str = "magnet:?xl=41412&xt=urn:tree:tiger:maxvzvawiidymg3uj5ihzijou35il4wzcqicpoa&dn=Magnet-%D1%81%D1%81%D1%8B%D0%BB%D0%BA%D0%B0.txt";
+
+    /// raven-magnet's test corpus. **The specimen worth having**: a published link carrying
+    /// `btih` alongside `tree:tiger`, which is exactly the multi-network shape that used to
+    /// abort the whole parse. Its btih is base32, so it exercises that path too.
+    const WILD_TIGER_PLUS_BTIH: &str = "magnet:?xt=urn:tree:tiger:7N5OAMRNGMSSEUE3ORHOKWN4WWIQ5X4EBOOTLJY&xt=urn:btih:QHQXPYWMACKDWKP47RRVIV7VOURXFE5Q";
+
+    /// raven-magnet's test corpus. ed2k + bitprint + md5 with no BitTorrent hash. Every hash in
+    /// it is a real hash - of the zero-length file.
+    const WILD_ZERO_LEN: &str = "magnet:?xt=urn:ed2k:31D6CFE0D16AE931B73C59D7E0C089C0&xl=0&dn=zero_len.fil&xt=urn:bitprint:3I42H3S6NNFQ2MSVX7XZKYAYSCX5QBYJ.LWPNACQDBZRYXW3VHJVCJ64QBZNGHOHHHZWCLNQ&xt=urn:md5:D41D8CD98F00B204E9800998ECF8427E";
+
+    /// Wikipedia, "Magnet URI scheme". A hybrid v1+v2 link. The shape is genuinely common; this
+    /// particular link is not a real torrent - btih is SHA1("") and btmh is SHA256(""), i.e. the
+    /// hashes of the empty file, which is what documentation placeholders tend to be.
+    const WILD_HYBRID_V1V2: &str = "magnet:?xt=urn:btih:da39a3ee5e6b4b0d3255bfef95601890afd80709&xt=urn:btmh:1220e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    #[test]
+    fn test_wild_non_bittorrent_links_are_rejected_cleanly() {
+        // No BitTorrent hash means there is nothing we can do with the link. It must fail, but
+        // it must fail on "no infohash" rather than on the first URN we did not recognise.
+        for link in [
+            WILD_SHAREAZA_TRIPLE,
+            WILD_SHAREAZA_BITPRINT,
+            WILD_TIGER_ONLY,
+            WILD_ZERO_LEN,
+        ] {
+            let err = match Magnet::parse(link) {
+                Ok(_) => panic!("{link} should not have parsed as a BitTorrent magnet"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("infohash"), "{link} -> {err}");
+        }
+    }
+
+    #[test]
+    fn test_wild_hybrid_v1_v2_link() {
+        let m = Magnet::parse(WILD_HYBRID_V1V2).unwrap();
+        assert_eq!(
+            m.as_id20().unwrap(),
+            Id20::from_str("da39a3ee5e6b4b0d3255bfef95601890afd80709").unwrap()
+        );
+        assert!(m.as_id32().is_some(), "the v2 hash should be kept too");
+    }
+
+    #[test]
+    fn test_wild_foreign_urn_alongside_a_real_infohash() {
+        // The regression this guards: before, ANY unrecognised xt aborted the whole parse, so
+        // the btih sitting next to that tigertree hash would have been thrown away.
+        let m = Magnet::parse(WILD_TIGER_PLUS_BTIH).unwrap();
+        assert_eq!(
+            m.as_id20().unwrap(),
+            Id20::from_str("81e177e2cc00943b29fcfc635457f575237293b0").unwrap(),
+            "base32 btih should decode to the same hash as its hex form"
+        );
+    }
 }
