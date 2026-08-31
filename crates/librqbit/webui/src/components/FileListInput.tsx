@@ -80,8 +80,9 @@ const newFileTree = (
         }
         return {
           id,
-          filename: file.components[file.components.length - 1],
-          pathComponents: file.components,
+          // Show what is on disk when it differs, so the tree matches reality.
+          filename: (file.on_disk_components ?? file.components).slice(-1)[0],
+          pathComponents: file.on_disk_components ?? file.components,
           length: file.length,
           have_bytes: stats ? (stats.file_progress[id] ?? 0) : 0,
         };

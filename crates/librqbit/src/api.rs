@@ -4,7 +4,9 @@ use anyhow::Context;
 use buffers::ByteBufOwned;
 use dht::{DhtStats, Id20};
 use http::StatusCode;
-use librqbit_core::torrent_metainfo::{FileDetailsAttrs, ValidatedTorrentMetaV1Info};
+use librqbit_core::torrent_metainfo::{
+    FileDetailsAttrs, ValidatedTorrentMetaV1Info, truncate_path_component,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -536,8 +538,24 @@ pub struct TorrentListResponse {
 
 #[derive(Serialize, Deserialize)]
 pub struct TorrentDetailsResponseFile {
+    /// The filename as declared by the torrent. NOT necessarily what is on disk - see
+    /// `on_disk_name`.
     pub name: String,
+    /// The path components as declared by the torrent.
     pub components: Vec<String>,
+    /// The filename as actually written to disk, relative to the output folder. Differs from
+    /// `name` when a component had to be shortened to fit the filesystem - see
+    /// [`librqbit_core::torrent_metainfo::truncate_path_component`]. Anything that opens the
+    /// file (a player, a script, a Flood/webui shim) must use this and not `name`.
+    #[serde(default)]
+    pub on_disk_name: String,
+    /// The on-disk path components, in the same relation to `components` as `on_disk_name` is
+    /// to `name`.
+    #[serde(default)]
+    pub on_disk_components: Vec<String>,
+    /// Whether any component was shortened, i.e. whether `on_disk_name` differs from `name`.
+    #[serde(default)]
+    pub truncated: bool,
     pub length: u64,
     pub included: bool,
     pub attributes: FileDetailsAttrs,
@@ -591,10 +609,19 @@ fn make_torrent_details(
             .map(|(idx, d)| {
                 let name = d.filename.to_string();
                 let components = d.filename.to_vec();
+                let on_disk_components: Vec<String> = components
+                    .iter()
+                    .map(|c| truncate_path_component(c).into_owned())
+                    .collect();
+                let truncated = on_disk_components != components;
+                let on_disk_name = on_disk_components.join(std::path::MAIN_SEPARATOR_STR);
                 let included = only_files.map(|o| o.contains(&idx)).unwrap_or(true);
                 TorrentDetailsResponseFile {
                     name,
                     components,
+                    on_disk_name,
+                    on_disk_components,
+                    truncated,
                     length: d.len,
                     included,
                     attributes: d.attrs(),

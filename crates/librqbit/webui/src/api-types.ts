@@ -5,8 +5,20 @@ export interface TorrentId {
 }
 
 export interface TorrentFile {
+  /** As declared by the torrent. NOT necessarily what is on disk - see on_disk_name. */
   name: string;
+  /** Path components as declared by the torrent. */
   components: string[];
+  /**
+   * As actually written to disk, relative to the output folder. Differs from `name` when a
+   * component had to be shortened to fit the filesystem. Anything that opens the file must use
+   * this. Optional: older servers do not send it.
+   */
+  on_disk_name?: string;
+  /** On-disk path components, standing to `components` as `on_disk_name` does to `name`. */
+  on_disk_components?: string[];
+  /** Whether any component was shortened. */
+  truncated?: boolean;
   length: number;
   included: boolean;
   attributes: TorrentFileAttributes;
