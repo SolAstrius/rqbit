@@ -818,6 +818,15 @@ impl StreamConnector {
     }
 
     /// STUN-discovered external uTP port to advertise (announce + handshake `p`), if any.
+    /// Whether `addr` is an address we announced as our own.
+    ///
+    /// Exact address AND port. Behind a shared VPN exit the address alone is not ours - a
+    /// Mullvad exit IP is shared by everyone using it, and blocking the whole IP would drop
+    /// every legitimate peer sitting behind the same exit.
+    pub fn is_self_addr(&self, addr: &SocketAddr) -> bool {
+        self.utp_external_addr == Some(*addr)
+    }
+
     pub fn utp_external_port(&self) -> Option<u16> {
         self.utp_external_addr.map(|a| a.port())
     }
@@ -1079,5 +1088,38 @@ mod tests {
             let expected = fast_socks5::new_udp_header(addr).unwrap();
             assert_eq!(buf, expected, "header mismatch for {addr}");
         }
+    }
+}
+
+#[cfg(test)]
+mod self_addr_tests {
+    use std::net::SocketAddr;
+
+    fn is_self(external: Option<SocketAddr>, addr: &str) -> bool {
+        // Mirrors StreamConnector::is_self_addr without building a whole connector.
+        external == Some(addr.parse().unwrap())
+    }
+
+    #[test]
+    fn exact_match_only() {
+        let ext: Option<SocketAddr> = Some("193.138.7.192:43105".parse().unwrap());
+
+        // Our own announced mapping.
+        assert!(is_self(ext, "193.138.7.192:43105"));
+
+        // Same IP, different port: a different peer behind the same shared VPN exit. Blocking
+        // this would drop every other Mullvad user on that exit.
+        assert!(!is_self(ext, "193.138.7.192:57393"));
+
+        // Same port, different IP: coincidence, not us.
+        assert!(!is_self(ext, "82.167.18.91:43105"));
+
+        // The v6 form of the same exit is NOT covered - STUN only discovers the v4 mapping.
+        assert!(!is_self(ext, "[2a02:ed04:3581:3::e009]:43105"));
+    }
+
+    #[test]
+    fn nothing_is_self_without_a_mapping() {
+        assert!(!is_self(None, "193.138.7.192:43105"));
     }
 }

@@ -1009,6 +1009,16 @@ impl TorrentStateLive {
         addr: SocketAddr,
         connect_timeout: Option<Duration>,
     ) -> crate::Result<bool> {
+        // We announce our STUN-discovered external mapping, so trackers, DHT and PEX all hand
+        // it straight back to us as a peer. Dialling it means dialling ourselves: the uTP
+        // socket refuses at its per-remote cap, the peer is requeued, and it happens again -
+        // hundreds of times a minute after a restart. Drop it here, where every source of peer
+        // candidates converges.
+        if self.shared.connector.is_self_addr(&addr) {
+            trace!(?addr, "ignoring our own announced address as a peer");
+            return Ok(false);
+        }
+
         match self.peers.add_if_not_seen(addr) {
             Some(handle) => handle,
             None => return Ok(false),
