@@ -42,6 +42,65 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// Deserialize BEP 19's `url-list`, which is a single string in some torrents and a list of
+/// strings in others. Both are common in the wild; neither is wrong.
+fn deserialize_url_list<'de, D, BufType>(deserializer: D) -> Result<Vec<BufType>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    BufType: serde::Deserialize<'de>,
+{
+    struct V<BufType>(std::marker::PhantomData<BufType>);
+
+    impl<'de, BufType> serde::de::Visitor<'de> for V<BufType>
+    where
+        BufType: serde::Deserialize<'de>,
+    {
+        type Value = Vec<BufType>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "a url string or a list of url strings")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(1));
+            while let Some(v) = seq.next_element::<BufType>()? {
+                out.push(v);
+            }
+            Ok(out)
+        }
+
+        fn visit_newtype_struct<D: serde::Deserializer<'de>>(
+            self,
+            d: D,
+        ) -> Result<Self::Value, D::Error> {
+            Ok(vec![BufType::deserialize(d)?])
+        }
+
+        fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+            // Route back through BufType so it can borrow or own as it likes.
+            BufType::deserialize(serde::de::value::BytesDeserializer::new(v)).map(|b| vec![b])
+        }
+
+        fn visit_borrowed_bytes<E: serde::de::Error>(self, v: &'de [u8]) -> Result<Self::Value, E> {
+            BufType::deserialize(serde::de::value::BorrowedBytesDeserializer::new(v))
+                .map(|b| vec![b])
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            self.visit_bytes(v.as_bytes())
+        }
+
+        fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+            self.visit_borrowed_bytes(v.as_bytes())
+        }
+    }
+
+    deserializer.deserialize_any(V(std::marker::PhantomData))
+}
+
 /// A parsed .torrent file.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct TorrentMetaV1<BufType> {
@@ -64,6 +123,15 @@ pub struct TorrentMetaV1<BufType> {
     pub publisher: Option<BufType>,
     #[serde(rename = "publisher-url", skip_serializing_if = "Option::is_none")]
     pub publisher_url: Option<BufType>,
+    /// BEP 19 web seeds ("GetRight" style). Bencoded as either a single string or a list of
+    /// them, hence the custom deserializer.
+    #[serde(
+        rename = "url-list",
+        default = "Vec::new",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_url_list"
+    )]
+    pub url_list: Vec<BufType>,
     #[serde(rename = "creation date", skip_serializing_if = "Option::is_none")]
     pub creation_date: Option<usize>,
 
@@ -593,6 +661,7 @@ where
             encoding: self.encoding.clone_to_owned(within_buffer),
             publisher: self.publisher.clone_to_owned(within_buffer),
             publisher_url: self.publisher_url.clone_to_owned(within_buffer),
+            url_list: self.url_list.clone_to_owned(within_buffer),
             creation_date: self.creation_date,
             info_hash: self.info_hash,
         }
@@ -722,6 +791,45 @@ mod tests {
         let name = format!("{}.{}", "я".repeat(300), "e".repeat(40));
         let out = super::truncate_path_component(&name);
         assert!(out.len() <= super::MAX_PATH_COMPONENT_BYTES);
+    }
+
+    #[test]
+    fn test_url_list_accepts_a_bare_string_and_a_list() {
+        use serde_derive::Deserialize;
+
+        #[derive(Deserialize)]
+        struct W {
+            #[serde(
+                rename = "url-list",
+                default = "Vec::new",
+                deserialize_with = "super::deserialize_url_list"
+            )]
+            url_list: Vec<buffers::ByteBufOwned>,
+        }
+
+        // A single string, as most one-mirror torrents write it.
+        let w: W = from_bytes(b"d8:url-list27:https://mirror.example/pub/e").unwrap();
+        assert_eq!(w.url_list.len(), 1);
+        assert_eq!(&*w.url_list[0].0, &b"https://mirror.example/pub/"[..]);
+
+        // A list of them.
+        let w: W =
+            from_bytes(b"d8:url-listl27:https://mirror.example/pub/25:http://other.example/pub/ee")
+                .unwrap();
+        assert_eq!(w.url_list.len(), 2);
+        assert_eq!(&*w.url_list[1].0, &b"http://other.example/pub/"[..]);
+
+        // Absent entirely - the overwhelmingly common case.
+        let w: W = from_bytes(b"d4:name1:ae").unwrap();
+        assert!(w.url_list.is_empty());
+    }
+
+    #[test]
+    #[cfg(any(feature = "sha1-ring", feature = "sha1-crypto-hash"))]
+    fn test_url_list_absent_in_real_torrent() {
+        let buf = include_bytes!("resources/test/private.torrent");
+        let torrent: TorrentMetaV1Borrowed = from_bytes(buf).unwrap();
+        assert!(torrent.url_list.is_empty());
     }
 
     #[test]
