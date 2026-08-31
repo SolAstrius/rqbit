@@ -1341,17 +1341,42 @@ impl Session {
                         }
                     }
 
+                    // x.pe carries peers in the link itself - the only way to bootstrap when
+                    // there is no tracker and no DHT. Additive: an explicit initial_peers list
+                    // is extended, not replaced.
+                    if !magnet.peers.is_empty() {
+                        opts.initial_peers
+                            .get_or_insert_with(Vec::new)
+                            .extend(magnet.peers.iter().copied());
+                    }
+
+                    // ws and as both name an HTTP copy of the content; only BEP 19 is
+                    // implemented, which is what nearly every one of them is in practice.
+                    let webseeds = magnet
+                        .http_sources()
+                        .filter_map(|u| match url::Url::parse(u) {
+                            Ok(u) if matches!(u.scheme(), "http" | "https") => Some(u),
+                            Ok(u) => {
+                                warn!(%u, "ignoring magnet web seed with unsupported scheme");
+                                None
+                            }
+                            Err(e) => {
+                                warn!(url = u, "ignoring unparseable magnet web seed: {e:#}");
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>();
+
                     InternalAddResult {
                         info_hash,
                         trackers: magnet
                             .trackers
-                            .into_iter()
-                            .filter_map(|t| url::Url::parse(&t).ok())
+                            .iter()
+                            .filter_map(|t| url::Url::parse(t).ok())
                             .collect(),
                         metadata: None,
-                        // Magnets have no url-list; a mirror can still be supplied explicitly.
-                        webseeds: Vec::new(),
-                        name: magnet.name,
+                        webseeds,
+                        name: magnet.name.clone(),
                     }
                 }
                 other => {
