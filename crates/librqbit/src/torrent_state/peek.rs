@@ -312,6 +312,18 @@ impl ManagedTorrent {
         };
         let _guard = self.shared.peek.register(spans, have);
 
+        // Wake the swarm up for this. A torrent with nothing selected is
+        // "finished", so its peers were dropped as not-needed and its peer
+        // tasks are idling; without this the peek waits out its whole timeout
+        // against zero live peers. This is the same nudge FileStream gives on
+        // every read of an unfinished file.
+        self.with_state(|st| {
+            if let super::ManagedTorrentState::Live(l) = st {
+                l.reconnect_all_not_needed_peers();
+                l.notify_new_pieces();
+            }
+        });
+
         // Wait until every wanted chunk of every range is on disk.
         let deadline = started + timeout;
         loop {
