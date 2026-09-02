@@ -158,8 +158,7 @@ pub async fn h_torrent_peek(
         req.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS),
     );
     if req.ranges.is_empty() {
-        return Err(crate::ApiError::from(anyhow::anyhow!("no ranges requested"))
-            .with_status(StatusCode::BAD_REQUEST));
+        return Err("no ranges requested").with_status(StatusCode::BAD_REQUEST);
     }
     let result = state
         .api
