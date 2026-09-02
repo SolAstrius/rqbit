@@ -14,14 +14,31 @@ export const TorrentCardContent: React.FC<{
   const statsResponse = torrent.stats ?? null;
   const state = statsResponse?.state ?? "";
   const error = statsResponse?.error ?? null;
+  // total_bytes is the SELECTED bytes; torrent_bytes is the torrent's real
+  // size. They differ whenever only some files are wanted, and a torrent that
+  // selected nothing has total_bytes 0 — which the old `totalBytes == 0 ? 100`
+  // rule turned into "100.00%, 0 Bytes/0 Bytes" for a 1.4 GiB torrent.
   const totalBytes = statsResponse?.total_bytes ?? 1;
+  const torrentBytes = statsResponse?.torrent_bytes ?? totalBytes;
+  const nothingSelected = statsResponse?.nothing_selected ?? false;
+  const peekPieces = statsResponse?.peek_pieces ?? 0;
   const progressBytes = statsResponse?.progress_bytes ?? 0;
-  const finished = statsResponse?.finished || false;
+  // Vacuous completion: nothing was asked for, so nothing is missing. Not done.
+  const finished = (statsResponse?.finished || false) && !nothingSelected;
+  const partialSelection = torrentBytes > totalBytes && !nothingSelected;
   const progressPercentage = error
     ? 100
-    : totalBytes == 0
-      ? 100
-      : (progressBytes / totalBytes) * 100;
+    : nothingSelected
+      ? 0
+      : totalBytes == 0
+        ? 100
+        : (progressBytes / totalBytes) * 100;
+
+  const progressLabel = nothingSelected
+    ? peekPieces > 0
+      ? `reading ${peekPieces} piece${peekPieces === 1 ? "" : "s"}`
+      : "no files selected"
+    : null;
 
   const formatPeersString = () => {
     let peer_stats = statsResponse?.live?.snapshot.peer_stats;
@@ -66,9 +83,9 @@ export const TorrentCardContent: React.FC<{
               <div>
                 <ProgressBar
                   now={progressPercentage}
-                  label={error}
+                  label={error ?? progressLabel}
                   variant={
-                    state == STATE_INITIALIZING
+                    state == STATE_INITIALIZING || nothingSelected
                       ? "warn"
                       : finished
                         ? "success"
@@ -83,8 +100,20 @@ export const TorrentCardContent: React.FC<{
                 </div>
                 <div className="flex gap-1 sm:gap-2 items-center">
                   <GoFile className="w-3 h-3 sm:w-4 sm:h-4" />
-                  <div>
-                    {formatBytes(progressBytes)}/{formatBytes(totalBytes)}
+                  <div title={partialSelection ? "downloaded / selected of total" : undefined}>
+                    {nothingSelected ? (
+                      formatBytes(torrentBytes)
+                    ) : (
+                      <>
+                        {formatBytes(progressBytes)}/{formatBytes(totalBytes)}
+                        {partialSelection && (
+                          <span className="text-tertiary">
+                            {" "}
+                            of {formatBytes(torrentBytes)}
+                          </span>
+                        )}
+                      </>
+                    )}
                   </div>
                 </div>
                 {statsResponse && (

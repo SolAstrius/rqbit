@@ -20,16 +20,24 @@ const TorrentTableRowUnmemoized: React.FC<TorrentTableRowProps> = ({
   const stats = torrent.stats;
   const state = stats?.state ?? "";
   const error = stats?.error ?? null;
+  // total_bytes is the SELECTED bytes, torrent_bytes the torrent's real size.
+  // Size must be the latter or a partial selection shows a torrent as tiny —
+  // and a torrent selecting nothing showed as "0 Bytes, 100%, Done".
   const totalBytes = stats?.total_bytes ?? 1;
+  const torrentBytes = stats?.torrent_bytes ?? totalBytes;
+  const nothingSelected = stats?.nothing_selected ?? false;
+  const peekPieces = stats?.peek_pieces ?? 0;
   const progressBytes = stats?.progress_bytes ?? 0;
-  const finished = stats?.finished || false;
+  const finished = (stats?.finished || false) && !nothingSelected;
   const live = !!stats?.live;
 
   const progressPercentage = error
     ? 100
-    : totalBytes === 0
-      ? 100
-      : Math.round((progressBytes / totalBytes) * 100);
+    : nothingSelected
+      ? 0
+      : totalBytes === 0
+        ? 100
+        : Math.round((progressBytes / totalBytes) * 100);
 
   const downloadSpeed = stats?.live?.download_speed?.human_readable ?? "-";
   const uploadSpeed = stats?.live?.upload_speed?.human_readable ?? "-";
@@ -39,7 +47,13 @@ const TorrentTableRowUnmemoized: React.FC<TorrentTableRowProps> = ({
   const peersDisplay = peerStats ? `${peerStats.live}/${peerStats.seen}` : "-";
 
   const eta = stats ? getCompletionETA(stats) : "-";
-  const displayEta = finished ? "Done" : eta;
+  const displayEta = nothingSelected
+    ? peekPieces > 0
+      ? "reading"
+      : "idle"
+    : finished
+      ? "Done"
+      : eta;
 
   const name = torrent.name ?? "";
 
@@ -101,7 +115,16 @@ const TorrentTableRowUnmemoized: React.FC<TorrentTableRowProps> = ({
               </div>
             )}
           </td>
-          <td className={numericCell}>{formatBytes(totalBytes)}</td>
+          <td
+            className={numericCell}
+            title={
+              torrentBytes > totalBytes
+                ? `${formatBytes(totalBytes)} selected of ${formatBytes(torrentBytes)}`
+                : undefined
+            }
+          >
+            {formatBytes(torrentBytes)}
+          </td>
           <td className={`w-24 ${cellBase} text-center`}>
             <div className="flex items-center gap-2">
               <div className="flex-1 h-1.5 bg-divider rounded-full overflow-hidden">
@@ -119,7 +142,7 @@ const TorrentTableRowUnmemoized: React.FC<TorrentTableRowProps> = ({
                 />
               </div>
               <span className="text-sm text-secondary w-8 text-right">
-                {progressPercentage}%
+                {nothingSelected ? "not selected" : `${progressPercentage}%`}
               </span>
             </div>
           </td>

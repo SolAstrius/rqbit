@@ -33,7 +33,8 @@ function getTableSortValue(
     case "name":
       return (t.name ?? "").toLowerCase();
     case "size":
-      return t.stats?.total_bytes ?? 0;
+      // The torrent's real size, so a partial selection does not sort as tiny.
+      return t.stats?.torrent_bytes ?? t.stats?.total_bytes ?? 0;
     case "progress":
       return t.stats?.total_bytes
         ? (t.stats.progress_bytes ?? 0) / t.stats.total_bytes
