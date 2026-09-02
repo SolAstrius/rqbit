@@ -198,6 +198,12 @@ export const API: RqbitAPI & { getVersion: () => Promise<string> } = {
   getTorrentHaves: async (index: number): Promise<Uint8Array> => {
     return new Uint8Array(await makeBinaryRequest(`/torrents/${index}/haves`));
   },
+  getTorrentPieceMap: async (index: number): Promise<Uint8Array> => {
+    // have | selected | partial, three equal-length bitfield planes.
+    return new Uint8Array(
+      await makeBinaryRequest(`/torrents/${index}/piece_map`),
+    );
+  },
   getLimits: (): Promise<LimitsConfig> => {
     return makeRequest("GET", "/torrents/limits");
   },

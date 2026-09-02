@@ -8,6 +8,9 @@ export const APIContext = createContext<RqbitAPI>({
   getTorrentDetails: () => {
     throw new Error("Function not implemented.");
   },
+  getTorrentPieceMap: () => {
+    throw new Error("Function not implemented.");
+  },
   getTorrentStats: () => {
     throw new Error("Function not implemented.");
   },

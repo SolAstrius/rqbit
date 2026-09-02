@@ -564,6 +564,15 @@ export const MockAPI: RqbitAPI & { getVersion: () => Promise<string> } = {
   getTorrentStreamUrl: () => null,
   getPlaylistUrl: () => null,
 
+  getTorrentPieceMap: async (index: number): Promise<Uint8Array> => {
+    // have | selected | partial. The mock treats everything as selected and
+    // nothing as partially read.
+    const one = await MockAPI.getTorrentHaves(index);
+    const out = new Uint8Array(one.length * 3);
+    out.set(one, 0);
+    out.fill(0xff, one.length, one.length * 2);
+    return out;
+  },
   getTorrentHaves: async (index: number): Promise<Uint8Array> => {
     const totalBytes = generateTotalBytes(index);
     const totalPieces = Math.ceil(totalBytes / (256 * 1024));

@@ -2251,7 +2251,7 @@ impl PeerHandler {
                             g.get_pieces_mut()?.take_inflight(chunk_info.piece_index);
                             g.get_pieces_mut()?
                                 .chunks_mut()
-                                .mark_piece_broken_if_not_have(chunk_info.piece_index);
+                                .forget_piece_chunks(chunk_info.piece_index);
                         }
                         None
                     }

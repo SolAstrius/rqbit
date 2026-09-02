@@ -52,6 +52,7 @@ async fn h_api_root(State(state): State<ApiState>, parts: Parts) -> impl IntoRes
             "GET /torrents/{id_or_infohash}": "Torrent details",
             "GET /torrents/{id_or_infohash}/metadata": "Download the corresponding torrent file",
             "GET /torrents/{id_or_infohash}/haves": "The bitfield of have pieces",
+            "GET /torrents/{id_or_infohash}/piece_map": "Per-piece have/selected/partial state, as SVG or three concatenated bitfields",
             "GET /torrents/{id_or_infohash}/playlist": "Generate M3U8 playlist for this torrent",
             "GET /torrents/{id_or_infohash}/stats/v1": "Torrent stats",
             "GET /torrents/{id_or_infohash}/peer_stats": "Per peer stats",
@@ -90,6 +91,7 @@ pub fn make_api_router(state: ApiState) -> Router {
         .route("/torrents", get(torrents::h_torrents_list))
         .route("/torrents/{id}", get(torrents::h_torrent_details))
         .route("/torrents/{id}/haves", get(torrents::h_torrent_haves))
+        .route("/torrents/{id}/piece_map", get(torrents::h_torrent_piece_map))
         .route("/torrents/{id}/metadata", get(torrents::h_metadata))
         .route("/torrents/{id}/stats", get(torrents::h_torrent_stats_v0))
         .route("/torrents/{id}/stats/v1", get(torrents::h_torrent_stats_v1))

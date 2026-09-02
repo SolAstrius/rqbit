@@ -562,6 +562,13 @@ impl ManagedTorrent {
                 .as_ref()
                 .map(|r| r.info.lengths().total_length())
                 .unwrap_or_default(),
+            torrent_bytes: self
+                .metadata
+                .load()
+                .as_ref()
+                .map(|r| r.info.lengths().total_length())
+                .unwrap_or_default(),
+            nothing_selected: false,
             file_progress: Vec::new(),
             state: S::Error,
             error: None,
@@ -629,6 +636,9 @@ impl ManagedTorrent {
             .and_then(|l| l.time_remaining.as_ref())
             .map(|t| t.as_secs());
         resp.finished_at = self.locked.read().finished_at;
+        // Vacuous completion: nothing was asked for, so nothing is missing.
+        // Flagged rather than left for the renderer to infer from a 0.
+        resp.nothing_selected = resp.total_bytes == 0 && resp.torrent_bytes > 0;
         resp
     }
 

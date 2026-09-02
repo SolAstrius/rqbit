@@ -58,10 +58,23 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({ torrent }) => {
 
   const peers = statsResponse.live?.snapshot.peer_stats;
 
+  // A torrent with no files selected is "finished" because nothing is missing.
+  // Calling that Seeding/Done is how a 1.5 GB torrent came to render as
+  // "0 Bytes, 100%, Done" — three wrong answers about a torrent that has
+  // downloaded nothing. Name the actual situation instead.
+  const nothingSelected = statsResponse.nothing_selected ?? false;
+  const peekPieces = statsResponse.peek_pieces ?? 0;
+  const torrentBytes = statsResponse.torrent_bytes ?? totalBytes;
+
   const stateDisplay = (() => {
     if (error) return { text: "Error", color: "text-error" };
     if (state === STATE_INITIALIZING)
       return { text: "Initializing", color: "text-warning" };
+    if (nothingSelected)
+      return {
+        text: peekPieces > 0 ? "Reading" : "No files selected",
+        color: "text-warning",
+      };
     if (state === STATE_PAUSED)
       return { text: "Paused", color: "text-secondary" };
     if (state === STATE_LIVE && finished)
@@ -97,11 +110,28 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({ torrent }) => {
       {/* Main stats line */}
       <div className="flex flex-wrap gap-x-4 gap-y-1">
         <span>
-          <LV label="Progress" value={`${progressPct.toFixed(1)}%`} />
-          <span className="text-tertiary">
-            {" "}
-            ({formatBytes(progressBytes)}/{formatBytes(totalBytes)})
-          </span>
+          {nothingSelected ? (
+            <>
+              <LV label="Size" value={formatBytes(torrentBytes)} />
+              <span className="text-tertiary">
+                {" "}
+                (nothing selected
+                {peekPieces > 0 ? `, ${peekPieces} piece(s) being read` : ""})
+              </span>
+            </>
+          ) : (
+            <>
+              <LV label="Progress" value={`${progressPct.toFixed(1)}%`} />
+              <span className="text-tertiary">
+                {" "}
+                ({formatBytes(progressBytes)}/{formatBytes(totalBytes)}
+                {torrentBytes > totalBytes
+                  ? ` of ${formatBytes(torrentBytes)}`
+                  : ""}
+                )
+              </span>
+            </>
+          )}
         </span>
         <span>
           <LV label="Down" value={downSpeed} />

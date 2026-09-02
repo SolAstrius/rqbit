@@ -182,7 +182,14 @@ export interface TorrentStats {
   file_progress: number[];
   progress_bytes: number;
   finished: boolean;
+  /** Bytes of the SELECTED files — what progress is measured against. */
   total_bytes: number;
+  /** Size of the whole torrent, whatever is selected. */
+  torrent_bytes?: number;
+  /** Selection is empty: nothing is downloading and `finished` is vacuous. */
+  nothing_selected?: boolean;
+  /** Pieces with an outstanding sparse read. */
+  peek_pieces?: number;
   live: LiveTorrentStats | null;
 }
 
@@ -268,6 +275,7 @@ export interface RqbitAPI {
   getTorrentDetails: (index: number) => Promise<TorrentDetails>;
   getTorrentStats: (index: number) => Promise<TorrentStats>;
   getTorrentHaves: (index: number) => Promise<Uint8Array>;
+  getTorrentPieceMap: (index: number) => Promise<Uint8Array>;
   getPeerStats: (index: number) => Promise<PeerStatsSnapshot>;
   getTorrentStreamUrl: (
     index: number,

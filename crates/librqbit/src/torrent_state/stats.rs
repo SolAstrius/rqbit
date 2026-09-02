@@ -73,7 +73,24 @@ pub struct TorrentStats {
     pub error: Option<String>,
     pub progress_bytes: u64,
     pub uploaded_bytes: u64,
+    /// Bytes of the SELECTED files — what "progress" is measured against, and
+    /// 0 when nothing is selected. Not the size of the torrent; see
+    /// `torrent_bytes`.
     pub total_bytes: u64,
+    /// Size of the whole torrent, regardless of what is selected. Always the
+    /// same number for a given torrent.
+    ///
+    /// Without this a consumer has no way to tell "a 0-byte torrent" from "a
+    /// 1.5 GB torrent with nothing selected": both report total_bytes 0,
+    /// progress 0/0, and therefore finished. Renderers that divide by
+    /// total_bytes then show a large torrent as "0 Bytes, 100%, Done", which is
+    /// three wrong answers in a row.
+    #[serde(default)]
+    pub torrent_bytes: u64,
+    /// True when the selection is empty — nothing is being downloaded and
+    /// `finished` is vacuously true. Peek reads still work against it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nothing_selected: bool,
     pub finished: bool,
     /// Upload/download ratio (uploaded_bytes / progress_bytes), 0 if nothing downloaded yet.
     /// Provided so API consumers don't have to recompute it (and divide-by-zero).

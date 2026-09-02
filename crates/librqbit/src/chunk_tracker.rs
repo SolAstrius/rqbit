@@ -279,6 +279,55 @@ impl ChunkTracker {
         }
     }
 
+    /// Forget the chunks of a piece WITHOUT queueing it for download.
+    ///
+    /// `mark_piece_broken_if_not_have` also sets the queue bit, which is right
+    /// when a real download failed but wrong after a peek: the piece belongs to
+    /// no selected file, so queueing it makes some peer fetch the whole
+    /// megabyte we went out of our way not to ask for. (Observed: one piece of
+    /// a peeked, nothing-selected torrent completing on its own.)
+    pub fn forget_piece_chunks(&mut self, index: ValidPieceIndex) {
+        if self
+            .have
+            .as_slice()
+            .get(index.get() as usize)
+            .map(|b| *b)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if let Some(s) = self.chunk_status.get_mut(self.lengths.chunk_range(index)) {
+            s.fill(false);
+        }
+        // Queue it only if something actually wants it.
+        let selected = self.is_piece_selected(index);
+        self.queue_pieces.set(index.get() as usize, selected);
+    }
+
+    /// One bit per piece: some chunks are on disk but the piece is not complete
+    /// and has never been hash-checked. This is what a peek leaves behind, and
+    /// what a renderer needs to distinguish "have" from "touched".
+    pub fn partial_pieces(&self) -> BF {
+        let mut bf = BF::from_boxed_slice(
+            vec![0u8; self.lengths.piece_bitfield_bytes()].into_boxed_slice(),
+        );
+        let have = self.have.as_slice();
+        for idx in 0..self.lengths.total_pieces() {
+            let Some(p) = self.lengths.validate_piece_index(idx) else {
+                continue;
+            };
+            if have.get(idx as usize).map(|b| *b).unwrap_or(false) {
+                continue;
+            }
+            if let Some(r) = self.chunk_status.get(self.lengths.chunk_range(p))
+                && r.any()
+            {
+                bf.set(idx as usize, true);
+            }
+        }
+        bf
+    }
+
     pub fn mark_piece_downloaded(&mut self, idx: ValidPieceIndex) {
         let id = idx.get() as usize;
         if !self.have.as_slice()[id] {
@@ -383,7 +432,7 @@ impl ChunkTracker {
         Ok(self.hns)
     }
 
-    pub(crate) fn get_selected_pieces(&self) -> &BF {
+    pub fn get_selected_pieces(&self) -> &BF {
         &self.selected
     }
 

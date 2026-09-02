@@ -81,6 +81,99 @@ pub async fn h_torrent_details(
     state.api.api_torrent_details(idx).map(axum::Json)
 }
 
+/// `GET /torrents/{id}/piece_map`
+///
+/// Three bitfields, one bit per piece, concatenated in this order and each
+/// padded to a byte boundary: `have`, `selected`, `partial`. Lengths are in the
+/// headers so a client never has to guess. SVG (the default, for a browser or a
+/// README) paints all three at once.
+pub async fn h_torrent_piece_map(
+    State(state): State<ApiState>,
+    Path(idx): Path<TorrentIdOrHash>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let (have, selected, partial, len) = state.api.api_piece_map(idx)?;
+
+    let wants_binary = headers
+        .get(http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.contains("application/octet-stream"));
+
+    if wants_binary {
+        let plane = have.as_raw_slice().len();
+        let mut out = Vec::with_capacity(plane * 3);
+        out.extend_from_slice(have.as_raw_slice());
+        out.extend_from_slice(selected.as_raw_slice());
+        out.extend_from_slice(partial.as_raw_slice());
+        return Ok((
+            [
+                (
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                ),
+                (
+                    HeaderName::from_static("x-bitfield-len"),
+                    HeaderValue::from_str(&len.to_string()).unwrap(),
+                ),
+                (
+                    HeaderName::from_static("x-bitfield-planes"),
+                    HeaderValue::from_static("have,selected,partial"),
+                ),
+            ],
+            out,
+        )
+            .into_response());
+    }
+
+    // Colours match the webui legend. Meaning, in priority order:
+    //   have      verified on disk
+    //   partial   some chunks on disk, never hash-checked (a sparse read)
+    //   selected  wanted, still missing
+    //   other     not selected and not touched
+    const HAVE: &str = "#22c55e";
+    const PARTIAL: &str = "#eab308";
+    const WANTED: &str = "#374151";
+    const UNWANTED: &str = "#1f2937";
+
+    let mut segments = String::new();
+    if len > 0 {
+        let w = 100.0 / len as f64;
+        let color_at = |i: usize| -> &'static str {
+            if have.get(i).map(|b| *b).unwrap_or(false) {
+                HAVE
+            } else if partial.get(i).map(|b| *b).unwrap_or(false) {
+                PARTIAL
+            } else if selected.get(i).map(|b| *b).unwrap_or(false) {
+                WANTED
+            } else {
+                UNWANTED
+            }
+        };
+        let mut i = 0usize;
+        while i < len as usize {
+            let c = color_at(i);
+            let start = i;
+            while i < len as usize && color_at(i) == c {
+                i += 1;
+            }
+            segments.push_str(&format!(
+                r#"<rect x="{:.4}%" y="0" width="{:.4}%" height="100%" fill="{}" />"#,
+                start as f64 * w,
+                (i - start) as f64 * w,
+                c
+            ));
+        }
+    }
+    let svg = format!(
+        r#"<svg width="100%" height="20" viewBox="0 0 100 100" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg">{segments}</svg>"#
+    );
+    Ok((
+        [(CONTENT_TYPE, HeaderValue::from_static("image/svg+xml"))],
+        svg,
+    )
+        .into_response())
+}
+
 pub async fn h_torrent_haves(
     State(state): State<ApiState>,
     Path(idx): Path<TorrentIdOrHash>,

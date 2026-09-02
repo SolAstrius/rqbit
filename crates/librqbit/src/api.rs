@@ -525,6 +525,25 @@ impl Api {
         })?)
     }
 
+    /// Per-piece state for rendering a piece map: (have, selected, partial, len).
+    ///
+    /// `have` is downloaded AND hash-verified. `selected` is what the user asked
+    /// for. `partial` is pieces with chunks on disk that are neither — what a
+    /// sparse read (see torrent_state::peek) leaves behind. A renderer that only
+    /// has `have` cannot tell an untouched torrent from one that has been read
+    /// all over, and cannot show that a torrent is deliberately downloading
+    /// nothing.
+    pub fn api_piece_map(&self, idx: TorrentIdOrHash) -> Result<(BF, BF, BF, u32)> {
+        let mgr = self.mgr_handle(idx)?;
+        Ok(mgr.with_chunk_tracker(|chunks| {
+            let have = BF::from_bitslice(chunks.get_have_pieces().as_slice());
+            let selected = chunks.get_selected_pieces().clone();
+            let partial = chunks.partial_pieces();
+            let len = chunks.get_lengths().total_pieces();
+            (have, selected, partial, len)
+        })?)
+    }
+
     pub async fn api_stream(&self, idx: TorrentIdOrHash, file_id: usize) -> Result<FileStream> {
         let mgr = self.mgr_handle(idx)?;
         Ok(mgr.stream(file_id).await?)
