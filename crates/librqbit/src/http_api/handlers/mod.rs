@@ -57,6 +57,7 @@ async fn h_api_root(State(state): State<ApiState>, parts: Parts) -> impl IntoRes
             "GET /torrents/{id_or_infohash}/peer_stats": "Per peer stats",
             "GET /torrents/{id_or_infohash}/peer_stats/prometheus": "Per peer stats in prometheus format",
             "GET /torrents/{id_or_infohash}/stream/{file_idx}": "Stream a file. Accepts Range header to seek.",
+            "POST /torrents/{id_or_infohash}/peek": "Sparse read: fetch only the chunks covering the given byte ranges. POST {\"file_id\": 0, \"ranges\": [[offset, len], ...]}. Bytes may be UNVERIFIED - see the x-rqbit-verified response header.",
             "GET /torrents/{id_or_infohash}/playlist": "Playlist for supported players",
             "POST /torrents": "Add a torrent here. magnet: or http:// or a local file.",
             "POST /torrents/create": "Create a torrent and start seeding. Body should be a local folder",
@@ -97,6 +98,7 @@ pub fn make_api_router(state: ApiState) -> Router {
             "/torrents/{id}/peer_stats/prometheus",
             get(torrents::h_peer_stats_prometheus),
         )
+        .route("/torrents/{id}/peek", post(streaming::h_torrent_peek))
         .route("/torrents/{id}/playlist", get(playlist::h_torrent_playlist))
         .route("/torrents/playlist", get(playlist::h_global_playlist))
         .route("/torrents/resolve_magnet", post(other::h_resolve_magnet))

@@ -282,7 +282,7 @@ impl Drop for FileStream {
 }
 
 impl ManagedTorrent {
-    fn with_storage_and_file<F, R>(
+    pub(crate) fn with_storage_and_file<F, R>(
         &self,
         file_id: usize,
         f: F,

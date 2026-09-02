@@ -43,6 +43,10 @@ impl<'de> Deserialize<'de> for OnlyFiles {
         use serde::de::Error;
 
         let s = String::deserialize(deserializer)?;
+        if s.trim().is_empty() {
+            // `?only_files=` — select nothing. See compute_only_files.
+            return Ok(OnlyFiles(Vec::new()));
+        }
         let list = s
             .split(',')
             .try_fold(Vec::<usize>::new(), |mut acc, c| match c.parse() {
@@ -54,11 +58,6 @@ impl<'de> Deserialize<'de> for OnlyFiles {
                     "only_files: failed to parse {c:?} as integer"
                 ))),
             })?;
-        if list.is_empty() {
-            return Err(D::Error::custom(
-                "only_files: should contain at least one file id",
-            ));
-        }
         Ok(OnlyFiles(list))
     }
 }

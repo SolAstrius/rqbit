@@ -87,7 +87,19 @@ pub struct TorrentStats {
     /// Enables seed-time based removal in downstream clients.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<u64>,
+    /// Number of pieces with an outstanding sparse read (torrent_state::peek).
+    /// Peeked bytes deliberately do NOT move progress_bytes or file_progress —
+    /// they are unverified and are never counted as downloaded — so without
+    /// this a client would see peers active on a "finished" torrent and have no
+    /// way to explain it. Zero for every torrent nobody is peeking.
+    #[serde(skip_serializing_if = "crate::torrent_state::stats::is_zero")]
+    #[serde(default)]
+    pub peek_pieces: usize,
     pub live: Option<LiveStats>,
+}
+
+pub(crate) fn is_zero(v: &usize) -> bool {
+    *v == 0
 }
 
 impl std::fmt::Display for TorrentStats {

@@ -93,6 +93,10 @@ impl PieceTracker {
     }
 
     /// Read-only access to the underlying ChunkTracker.
+    pub fn chunks_mut(&mut self) -> &mut ChunkTracker {
+        &mut self.chunks
+    }
+
     pub fn chunks(&self) -> &ChunkTracker {
         &self.chunks
     }

@@ -210,6 +210,16 @@ impl ChunkTracker {
         &mut *self.have
     }
 
+    /// Whether the piece belongs to a file the user actually selected. A peek
+    /// may only narrow requests for pieces where this is false — see
+    /// [`crate::torrent_state::peek`].
+    pub fn is_piece_selected(&self, index: ValidPieceIndex) -> bool {
+        self.selected
+            .get(index.get() as usize)
+            .map(|b| *b)
+            .unwrap_or(false)
+    }
+
     pub fn reserve_needed_piece(&mut self, index: ValidPieceIndex) {
         self.queue_pieces.set(index.get() as usize, false)
     }
@@ -281,6 +291,13 @@ impl ChunkTracker {
         }
     }
 
+    /// Gates seeding. This is deliberately keyed on `have` — a fully downloaded
+    /// AND hash-verified piece — not on `chunk_status`. Peeked chunks
+    /// (see [`crate::torrent_state::peek`]) sit on disk inside pieces that will
+    /// never be completed or verified, so they are never eligible to upload.
+    /// That is not an oversight to be optimised away later: serving bytes we
+    /// have not checked would make us a source of corruption for the swarm, and
+    /// there is no way to prove a partial piece is honest.
     pub fn is_chunk_ready_to_upload(&self, chunk: &ChunkInfo) -> bool {
         self.have
             .as_slice()

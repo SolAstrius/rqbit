@@ -1128,7 +1128,12 @@ impl TorrentStateLive {
     // We might have the torrent "finished" i.e. no selected files. But if someone is streaming files despite
     // them being selected, we aren't fully "finished".
     fn is_finished_and_no_active_streams(&self) -> bool {
+        // An outstanding peek counts as work in progress. Without this a
+        // torrent with nothing selected is "finished" the moment it is added,
+        // every peer is dropped as uninteresting, and a peek registered against
+        // it waits forever for chunks nobody is left to ask for.
         self.is_finished()
+            && self.shared.peek.is_empty()
             && !self.has_active_streams_unfinished_files(
                 &self.lock_read("is_finished_and_dont_need_peers"),
             )
@@ -1138,6 +1143,9 @@ impl TorrentStateLive {
         if let Err(e) = self.files.on_piece_completed(id) {
             debug!(?id, "file storage errored in on_piece_completed(): {e:#}");
         }
+        // A verified piece satisfies any peek waiting on it outright, and those
+        // bytes are the good kind: hash-checked.
+        self.shared.peek.on_piece_completed(id);
         let mut g = self.lock_write("on_piece_completed");
         let locked = &mut **g;
         let pieces = locked.get_pieces_mut()?;
@@ -1729,7 +1737,16 @@ impl PeerHandler {
                 let result = pieces.acquire_piece(AcquireRequest {
                     peer: self.addr,
                     peer_avg_time: self.counters.average_piece_download_time(),
-                    priority_pieces: self.state.streams.iter_next_pieces(&self.state.lengths),
+                    // Peeks first: they are tiny, latency-bound and usually
+                    // block a caller that is waiting on the wire, whereas a
+                    // stream's lookahead is speculative by construction.
+                    priority_pieces: self
+                        .state
+                        .shared
+                        .peek
+                        .priority_pieces()
+                        .into_iter()
+                        .chain(self.state.streams.iter_next_pieces(&self.state.lengths)),
                     file_priorities,
                     file_infos: &self.state.metadata.file_infos,
                     peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
@@ -1968,7 +1985,32 @@ impl PeerHandler {
                 }
             };
 
+            // A peek narrows the request to the chunks it actually wants, but
+            // ONLY for a piece no selected file needs. If the piece is selected
+            // the user asked for the whole thing, so download it in full and let
+            // the peek be satisfied as a side effect; narrowing there would
+            // leave a permanent hole in a file that is supposed to complete.
+            let peek_chunks = {
+                let selected = self
+                    .state
+                    .lock_read("peek_is_piece_selected")
+                    .get_chunks()
+                    .ok()
+                    .map(|c| c.is_piece_selected(next))
+                    .unwrap_or(true);
+                if selected {
+                    None
+                } else {
+                    self.state.shared.peek.wanted_chunks(next)
+                }
+            };
+
             for chunk in self.state.lengths.iter_chunk_infos(next) {
+                if let Some(wanted) = &peek_chunks
+                    && !wanted.contains(&chunk.chunk_index)
+                {
+                    continue;
+                }
                 let request = Request {
                     index: next.get(),
                     begin: chunk.offset,
@@ -2184,7 +2226,29 @@ impl PeerHandler {
                         debug!("piece={} was done by someone else, ignoring", piece.index);
                         return Ok(());
                     }
-                    Some(ChunkMarkingResult::NotCompleted) => None,
+                    Some(ChunkMarkingResult::NotCompleted) => {
+                        // The piece is still partial. If a peek wanted exactly
+                        // these chunks and has them all now, nothing is ever
+                        // going to complete this piece — release it so it is not
+                        // stuck in-flight forever, and reset its chunk bookkeeping
+                        // so a later real download of the same piece starts clean.
+                        // The BYTES stay on disk, which is what the peek reads;
+                        // they are simply not accounted as progress, and `have`
+                        // is never set, so they are never uploaded to a peer and
+                        // never counted as downloaded. See torrent_state::peek.
+                        if state.shared.peek.on_chunk_downloaded(chunk_info)
+                            && !g
+                                .get_chunks()
+                                .map(|c| c.is_piece_selected(chunk_info.piece_index))
+                                .unwrap_or(true)
+                        {
+                            g.get_pieces_mut()?.take_inflight(chunk_info.piece_index);
+                            g.get_pieces_mut()?
+                                .chunks_mut()
+                                .mark_piece_broken_if_not_have(chunk_info.piece_index);
+                        }
+                        None
+                    }
                     None => {
                         anyhow::bail!(
                             "bogus data received: {:?}, cannot map this to a chunk, dropping peer",

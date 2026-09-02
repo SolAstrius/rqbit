@@ -1,6 +1,7 @@
 pub mod initializing;
 pub mod live;
 pub mod paused;
+pub mod peek;
 pub mod stats;
 mod streaming;
 pub mod utils;
@@ -221,6 +222,12 @@ pub struct ManagedTorrentShared {
     pub(crate) magnet_name: Option<String>,
 
     pub(crate) client_name_and_version: String,
+
+    /// Outstanding sparse reads (see [`peek`]). Not configuration, but it lives
+    /// here because it is the one place reachable from BOTH the peer requester
+    /// (which owns only `Arc<ManagedTorrentShared>`) and the API, and because a
+    /// peek registered while paused must survive the transition to live.
+    pub peek: peek::PeekRegistry,
 }
 
 impl ManagedTorrentShared {
@@ -564,6 +571,7 @@ impl ManagedTorrent {
             ratio: 0.0,
             eta_seconds: None,
             finished_at: None,
+            peek_pieces: self.shared.peek.len(),
             live: None,
         };
 

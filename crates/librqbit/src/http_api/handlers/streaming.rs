@@ -123,3 +123,71 @@ pub async fn h_torrent_stream_file(
     let s = tokio_util::io::ReaderStream::with_capacity(stream, 65536);
     Ok((status, (output_headers, axum::body::Body::from_stream(s))))
 }
+
+// -----------------------------------------------------------------------------
+// Sparse reads
+// -----------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct PeekRequest {
+    file_id: usize,
+    /// `[[offset, len], ...]` within the file. May overlap, need not be sorted.
+    ranges: Vec<(u64, u64)>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+/// `POST /torrents/{id}/peek`
+///
+/// Body is [`PeekRequest`]; the response body is the requested ranges
+/// concatenated in request order, as `application/octet-stream`. The caller
+/// knows each range's length, so no framing is sent.
+///
+/// `x-rqbit-verified` is the header that matters: `false` means at least one
+/// range came out of a partial piece and its hash was never checked, so the
+/// bytes are whatever a peer supplied. `x-rqbit-unverified-ranges` lists the
+/// indices of those ranges. Both are always present.
+pub async fn h_torrent_peek(
+    State(state): State<ApiState>,
+    Path(id): Path<TorrentIdOrHash>,
+    axum::Json(req): axum::Json<PeekRequest>,
+) -> Result<impl IntoResponse> {
+    const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+    const MAX_TIMEOUT_MS: u64 = 600_000;
+    let timeout = std::time::Duration::from_millis(
+        req.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS),
+    );
+    if req.ranges.is_empty() {
+        return Err(crate::ApiError::from(anyhow::anyhow!("no ranges requested"))
+            .with_status(StatusCode::BAD_REQUEST));
+    }
+    let result = state
+        .api
+        .api_peek(id, req.file_id, &req.ranges, timeout)
+        .await?;
+
+    let unverified: Vec<usize> = result
+        .ranges
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.verified && r.len > 0)
+        .map(|(i, _)| i)
+        .collect();
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(
+        "x-rqbit-verified",
+        HeaderValue::from_static(if result.all_verified { "true" } else { "false" }),
+    );
+    if let Ok(v) = HeaderValue::from_str(&serde_json::to_string(&unverified).unwrap_or_default()) {
+        headers.insert("x-rqbit-unverified-ranges", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&result.waited.as_millis().to_string()) {
+        headers.insert("x-rqbit-waited-ms", v);
+    }
+    Ok((headers, result.data))
+}

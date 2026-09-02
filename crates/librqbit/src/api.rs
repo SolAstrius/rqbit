@@ -529,6 +529,20 @@ impl Api {
         let mgr = self.mgr_handle(idx)?;
         Ok(mgr.stream(file_id).await?)
     }
+
+    /// Sparse read: fetch only the 16 KiB chunks covering the given byte ranges.
+    /// See [`crate::torrent_state::peek`] for what this does and does not
+    /// guarantee — in particular the bytes may be UNVERIFIED.
+    pub async fn api_peek(
+        &self,
+        idx: TorrentIdOrHash,
+        file_id: usize,
+        ranges: &[(u64, u64)],
+        timeout: std::time::Duration,
+    ) -> Result<crate::torrent_state::peek::PeekResult> {
+        let mgr = self.mgr_handle(idx)?;
+        Ok(mgr.peek_ranges(file_id, ranges, timeout).await?)
+    }
 }
 
 #[derive(Serialize)]

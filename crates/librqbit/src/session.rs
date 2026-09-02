@@ -228,6 +228,11 @@ fn compute_only_files(
                     bail!("file id {} is out of range", id);
                 }
             }
+            // An EMPTY list is legal and means "select nothing": add the torrent,
+            // resolve its metadata, download none of it. That is the honest way
+            // to say "I only want to peek at this" — the alternative people
+            // reach for otherwise is selecting the smallest file as a decoy,
+            // which downloads a file nobody asked for and misreports progress.
             Ok(Some(only_files))
         }
         (None, Some(filename_re)) => {
@@ -1649,6 +1654,7 @@ impl Session {
                 session: Arc::downgrade(self),
                 magnet_name: name,
                 client_name_and_version: self.client_name_and_version.clone(),
+                peek: Default::default(),
             });
 
             let initializing = Arc::new(TorrentStateInitializing::new(
