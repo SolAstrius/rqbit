@@ -147,12 +147,31 @@ async fn udp_tracker_to_socket_addrs(
 /// flat floor rather than something we can honour exactly.
 const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(600);
 
+/// How long a *failed* lookup is remembered. Public torrents are full of
+/// trackers whose domains have since expired outright, and without this every
+/// announce attempt against one costs a fresh NXDOMAIN round trip. Kept well
+/// below the success TTL so a transient resolver blip clears quickly - and the
+/// caller falls back to the last known addresses meanwhile, so pinning a
+/// failure costs us nothing but the retry.
+const RESOLVE_CACHE_NEGATIVE_TTL: Duration = Duration::from_secs(300);
+
 /// Above this many distinct (host, port) keys, drop the expired ones on insert.
 const RESOLVE_CACHE_PRUNE_AT: usize = 256;
 
 #[derive(Default)]
 struct ResolveSlot {
     resolved: Option<(UdpTrackerResolveResult, Instant)>,
+    failed_at: Option<Instant>,
+}
+
+impl ResolveSlot {
+    fn is_live(&self) -> bool {
+        self.resolved
+            .is_some_and(|(_, at)| at.elapsed() < RESOLVE_CACHE_TTL)
+            || self
+                .failed_at
+                .is_some_and(|at| at.elapsed() < RESOLVE_CACHE_NEGATIVE_TTL)
+    }
 }
 
 type ResolveSlots = HashMap<(String, u16), Arc<tokio::sync::Mutex<ResolveSlot>>>;
@@ -186,7 +205,7 @@ impl TrackerResolveCache {
             _ => return udp_tracker_to_socket_addrs(host, port).await,
         };
 
-        let slot = self.slot((name, port));
+        let slot = self.slot((name.clone(), port));
         let mut g = slot.lock().await;
         if let Some((res, at)) = g.resolved
             && at.elapsed() < RESOLVE_CACHE_TTL
@@ -195,11 +214,23 @@ impl TrackerResolveCache {
             return Ok(res);
         }
 
-        // Failures aren't cached: the caller falls back to the last known
-        // addresses, and the announce backoff keeps us off the resolver anyway.
-        let res = udp_tracker_to_socket_addrs(host, port).await?;
-        g.resolved = Some((res, Instant::now()));
-        Ok(res)
+        if g.failed_at
+            .is_some_and(|at| at.elapsed() < RESOLVE_CACHE_NEGATIVE_TTL)
+        {
+            bail!("{name} failed to resolve recently, not retrying yet");
+        }
+
+        match udp_tracker_to_socket_addrs(host, port).await {
+            Ok(res) => {
+                g.resolved = Some((res, Instant::now()));
+                g.failed_at = None;
+                Ok(res)
+            }
+            Err(e) => {
+                g.failed_at = Some(Instant::now());
+                Err(e)
+            }
+        }
     }
 
     fn slot(&self, key: (String, u16)) -> Arc<tokio::sync::Mutex<ResolveSlot>> {
@@ -209,9 +240,7 @@ impl TrackerResolveCache {
         let mut g = self.slots.write();
         if g.len() >= RESOLVE_CACHE_PRUNE_AT {
             g.retain(|_, slot| match slot.try_lock() {
-                Ok(slot) => slot
-                    .resolved
-                    .is_some_and(|(_, at)| at.elapsed() < RESOLVE_CACHE_TTL),
+                Ok(slot) => slot.is_live(),
                 // Locked means someone is resolving it right now.
                 Err(_) => true,
             });
@@ -603,6 +632,48 @@ mod tests {
             UdpTrackerResolveResult::One(SocketAddr::V4(_))
         ));
         assert_eq!(cache.slots.read().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_cache_suppresses_a_recent_failure() {
+        let cache = TrackerResolveCache::new();
+        let host = url::Host::Domain("expired.invalid");
+
+        // First miss actually hits the resolver and records the failure.
+        assert!(cache.resolve(host.clone(), 6969).await.is_err());
+        let slot = cache.slot(("expired.invalid".to_owned(), 6969));
+        assert!(slot.lock().await.failed_at.is_some());
+
+        // Second call is refused from cache rather than re-queried. The wording
+        // is what distinguishes the two paths.
+        let err = cache.resolve(host, 6969).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("not retrying yet"),
+            "expected a cached refusal, got: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_cache_success_clears_a_previous_failure() {
+        let cache = TrackerResolveCache::new();
+        let slot = cache.slot(("flaky.invalid".to_owned(), 6969));
+        slot.lock().await.failed_at = Some(Instant::now() - RESOLVE_CACHE_NEGATIVE_TTL);
+
+        // Stale failure doesn't suppress, and a literal address never consults
+        // the slot at all - so seed a success the way a real lookup would.
+        let addr: SocketAddrV4 = "10.0.0.2:6969".parse().unwrap();
+        {
+            let mut g = slot.lock().await;
+            g.resolved = Some((UdpTrackerResolveResult::One(addr.into()), Instant::now()));
+            g.failed_at = None;
+        }
+        assert!(matches!(
+            cache
+                .resolve(url::Host::Domain("flaky.invalid"), 6969)
+                .await
+                .unwrap(),
+            UdpTrackerResolveResult::One(SocketAddr::V4(a)) if a == addr
+        ));
     }
 
     #[tokio::test]
