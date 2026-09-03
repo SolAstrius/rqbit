@@ -70,7 +70,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
-use tracker_comms::{TrackerComms, UdpTrackerClient};
+use tracker_comms::{TrackerComms, TrackerResolveCache, UdpTrackerClient};
 
 pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
 
@@ -136,6 +136,9 @@ pub struct Session {
     pub(crate) connector: Arc<StreamConnector>,
     reqwest_client: reqwest::Client,
     udp_tracker_client: UdpTrackerClient,
+    // Shared across all torrents so that the same tracker hostname isn't
+    // resolved once per (torrent, tracker) announce loop.
+    tracker_resolve_cache: TrackerResolveCache,
     // When set, udp:// trackers are skipped (a proxy is configured but UDP-over-SOCKS5
     // couldn't be established, so using them would leak the real IP).
     skip_udp_trackers: bool,
@@ -932,6 +935,7 @@ impl Session {
                     opts.concurrent_init_limit.unwrap_or(3),
                 )),
                 udp_tracker_client,
+                tracker_resolve_cache: TrackerResolveCache::new(),
                 skip_udp_trackers,
                 ratelimits: Limits::new(opts.ratelimits),
                 ipv4_only: opts.ipv4_only,
@@ -1872,6 +1876,7 @@ impl Session {
             self.announce_port().unwrap_or(4240),
             self.reqwest_client.clone(),
             self.udp_tracker_client.clone(),
+            self.tracker_resolve_cache.clone(),
             self.skip_udp_trackers,
         );
 

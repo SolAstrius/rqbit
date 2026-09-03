@@ -1,9 +1,11 @@
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::net::SocketAddrV4;
 use std::net::SocketAddrV6;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::Context;
 use anyhow::bail;
@@ -14,6 +16,8 @@ use futures::StreamExt;
 use futures::future::Either;
 use futures::stream::BoxStream;
 use futures::stream::FuturesUnordered;
+use parking_lot::RwLock;
+use rand::Rng;
 use tracing::Instrument;
 use tracing::debug;
 use tracing::debug_span;
@@ -35,6 +39,7 @@ pub struct TrackerComms {
     // This MUST be set as trackers don't work with 0 port.
     announce_port: u16,
     reqwest_client: reqwest::Client,
+    resolve_cache: TrackerResolveCache,
     key: u32,
 }
 
@@ -137,6 +142,98 @@ async fn udp_tracker_to_socket_addrs(
     Ok(res)
 }
 
+/// How long a resolved UDP tracker hostname is reused before we hit the
+/// resolver again. getaddrinfo doesn't hand back the record's TTL, so this is a
+/// flat floor rather than something we can honour exactly.
+const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(600);
+
+/// Above this many distinct (host, port) keys, drop the expired ones on insert.
+const RESOLVE_CACHE_PRUNE_AT: usize = 256;
+
+#[derive(Default)]
+struct ResolveSlot {
+    resolved: Option<(UdpTrackerResolveResult, Instant)>,
+}
+
+type ResolveSlots = HashMap<(String, u16), Arc<tokio::sync::Mutex<ResolveSlot>>>;
+
+/// A session-wide cache in front of UDP tracker hostname resolution.
+///
+/// Each (torrent, tracker) pair runs its own announce loop, and without this
+/// every one of them resolves independently on every announce. A few hundred
+/// torrents sharing the same handful of public trackers turn that into
+/// thousands of identical getaddrinfo calls an hour, most fired in the same
+/// instant. The per-key mutex also collapses a cold miss into one in-flight
+/// lookup that the rest wait on.
+#[derive(Clone, Default)]
+pub struct TrackerResolveCache {
+    slots: Arc<RwLock<ResolveSlots>>,
+}
+
+impl TrackerResolveCache {
+    pub fn new() -> Self {
+        Default::default()
+    }
+
+    async fn resolve(
+        &self,
+        host: url::Host<&str>,
+        port: u16,
+    ) -> anyhow::Result<UdpTrackerResolveResult> {
+        let name = match host {
+            url::Host::Domain(name) => name.to_owned(),
+            // Literal addresses never touch the resolver.
+            _ => return udp_tracker_to_socket_addrs(host, port).await,
+        };
+
+        let slot = self.slot((name, port));
+        let mut g = slot.lock().await;
+        if let Some((res, at)) = g.resolved
+            && at.elapsed() < RESOLVE_CACHE_TTL
+        {
+            trace!(?res, "resolved from cache");
+            return Ok(res);
+        }
+
+        // Failures aren't cached: the caller falls back to the last known
+        // addresses, and the announce backoff keeps us off the resolver anyway.
+        let res = udp_tracker_to_socket_addrs(host, port).await?;
+        g.resolved = Some((res, Instant::now()));
+        Ok(res)
+    }
+
+    fn slot(&self, key: (String, u16)) -> Arc<tokio::sync::Mutex<ResolveSlot>> {
+        if let Some(slot) = self.slots.read().get(&key) {
+            return slot.clone();
+        }
+        let mut g = self.slots.write();
+        if g.len() >= RESOLVE_CACHE_PRUNE_AT {
+            g.retain(|_, slot| match slot.try_lock() {
+                Ok(slot) => slot
+                    .resolved
+                    .is_some_and(|(_, at)| at.elapsed() < RESOLVE_CACHE_TTL),
+                // Locked means someone is resolving it right now.
+                Err(_) => true,
+            });
+        }
+        g.entry(key).or_default().clone()
+    }
+}
+
+/// Floor and ceiling for the retry delay after a failed UDP announce.
+const ANNOUNCE_FAILURE_MIN_RETRY: Duration = Duration::from_secs(60);
+const ANNOUNCE_FAILURE_MAX_RETRY: Duration = Duration::from_secs(1800);
+
+/// 60s doubling up to 30 minutes, with +/-12.5% jitter so the torrents sharing
+/// a dead tracker don't line up into one thundering herd.
+fn announce_failure_backoff(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(5);
+    let base = ANNOUNCE_FAILURE_MIN_RETRY
+        .saturating_mul(1u32 << shift)
+        .min(ANNOUNCE_FAILURE_MAX_RETRY);
+    base.mul_f64(1.0 + rand::rng().random_range(-0.125f64..0.125))
+}
+
 impl TrackerComms {
     // TODO: fix too many args
     #[allow(clippy::too_many_arguments)]
@@ -149,6 +246,7 @@ impl TrackerComms {
         announce_port: u16,
         reqwest_client: reqwest::Client,
         udp_client: UdpTrackerClient,
+        resolve_cache: TrackerResolveCache,
         // Set when UDP trackers must be skipped - i.e. a SOCKS5 proxy is
         // configured but UDP-over-SOCKS couldn't be established, so using UDP
         // trackers would leak the real IP. When UDP-over-SOCKS works, the udp
@@ -189,6 +287,7 @@ impl TrackerComms {
                 tx,
                 announce_port,
                 reqwest_client,
+                resolve_cache,
                 key: rand::random(),
             });
             let mut futures = FuturesUnordered::new();
@@ -341,6 +440,7 @@ impl TrackerComms {
         );
 
         let mut sleep_interval: Option<Duration> = None;
+        let mut consecutive_failures: u32 = 0;
         let mut prev_addrs: Option<UdpTrackerResolveResult> = None;
         loop {
             if let Some(i) = sleep_interval {
@@ -350,7 +450,8 @@ impl TrackerComms {
 
             // This should retry forever until the addrs are resolved.
             let addrs = (async || {
-                udp_tracker_to_socket_addrs(host.clone(), port)
+                self.resolve_cache
+                    .resolve(host.clone(), port)
                     .instrument(trace_span!("resolve", ?host))
                     .await
                     .or_else(|err| prev_addrs.ok_or(err))
@@ -367,19 +468,12 @@ impl TrackerComms {
 
             prev_addrs = Some(addrs);
 
-            match addrs {
-                UdpTrackerResolveResult::One(addr) => {
-                    match self
-                        .tracker_one_request_udp(addr, &client)
-                        .instrument(trace_span!("udp request", ?addr))
-                        .await
-                    {
-                        Ok(sleep) => sleep_interval = Some(sleep),
-                        Err(_) => {
-                            sleep_interval = Some(sleep_interval.unwrap_or(Duration::from_secs(60)))
-                        }
-                    }
-                }
+            let announced = match addrs {
+                UdpTrackerResolveResult::One(addr) => self
+                    .tracker_one_request_udp(addr, &client)
+                    .instrument(trace_span!("udp request", ?addr))
+                    .await
+                    .ok(),
                 UdpTrackerResolveResult::Two(v4, v6) => {
                     let (r4, r6) = tokio::join!(
                         self.tracker_one_request_udp(v4.into(), &client)
@@ -387,14 +481,27 @@ impl TrackerComms {
                         self.tracker_one_request_udp(v6.into(), &client)
                             .instrument(trace_span!("udp request", addr=?v6))
                     );
-                    sleep_interval = Some(
-                        r4.or(r6)
-                            .ok()
-                            .or(sleep_interval)
-                            .unwrap_or(Duration::from_secs(60)),
-                    )
+                    r4.or(r6).ok()
                 }
-            }
+            };
+
+            sleep_interval = Some(match announced {
+                Some(interval) => {
+                    consecutive_failures = 0;
+                    interval
+                }
+                None => {
+                    // Dead trackers stay in torrent files forever. Retrying one
+                    // every ~60s for the lifetime of the torrent, times every
+                    // torrent that lists it, is most of what a large session
+                    // does all day - so back off instead of holding the last
+                    // known interval.
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    let backoff = announce_failure_backoff(consecutive_failures);
+                    debug!(consecutive_failures, retry_in=?backoff, "announce failed");
+                    backoff
+                }
+            });
         }
     }
 
@@ -443,5 +550,79 @@ impl TrackerComms {
                 Err(e)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_then_caps() {
+        // Nominal delays, ignoring jitter: 60, 120, 240, 480, 960, then capped.
+        for (failures, expected) in [
+            (1u32, 60u64),
+            (2, 120),
+            (3, 240),
+            (4, 480),
+            (5, 960),
+            (6, 1800),
+            (100, 1800),
+        ] {
+            let got = announce_failure_backoff(failures).as_secs_f64();
+            let expected = expected as f64;
+            assert!(
+                got >= expected * 0.875 && got <= expected * 1.125,
+                "failures={failures}: {got}s not within jitter of {expected}s"
+            );
+        }
+    }
+
+    #[test]
+    fn backoff_is_jittered() {
+        let delays: HashSet<u128> = (0..32)
+            .map(|_| announce_failure_backoff(6).as_micros())
+            .collect();
+        assert!(delays.len() > 1, "backoff should not be a fixed delay");
+    }
+
+    #[tokio::test]
+    async fn resolve_cache_serves_repeats_without_resolving() {
+        let cache = TrackerResolveCache::new();
+        // Nothing resolvable, so a miss is guaranteed to fail. If a second call
+        // returned Ok it would mean we'd cached and re-served an error.
+        let host = url::Host::Domain("nonexistent.invalid");
+        assert!(cache.resolve(host.clone(), 6969).await.is_err());
+        assert!(cache.resolve(host.clone(), 6969).await.is_err());
+        assert_eq!(cache.slots.read().len(), 1);
+
+        // Literal addresses resolve without ever taking a cache slot.
+        let v4 = url::Host::Ipv4("1.2.3.4".parse().unwrap());
+        assert!(matches!(
+            cache.resolve(v4, 6969).await.unwrap(),
+            UdpTrackerResolveResult::One(SocketAddr::V4(_))
+        ));
+        assert_eq!(cache.slots.read().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_cache_reuses_a_fresh_entry() {
+        let cache = TrackerResolveCache::new();
+        let host = url::Host::Domain("cached.invalid");
+        let addr: SocketAddrV4 = "10.0.0.1:6969".parse().unwrap();
+        cache
+            .slot(("cached.invalid".to_owned(), 6969))
+            .lock()
+            .await
+            .resolved = Some((UdpTrackerResolveResult::One(addr.into()), Instant::now()));
+
+        // Would fail if it hit the resolver; the fresh entry is served instead.
+        assert!(matches!(
+            cache.resolve(host.clone(), 6969).await.unwrap(),
+            UdpTrackerResolveResult::One(SocketAddr::V4(a)) if a == addr
+        ));
+
+        // A different port is a different key, so it misses and fails.
+        assert!(cache.resolve(host, 80).await.is_err());
     }
 }
