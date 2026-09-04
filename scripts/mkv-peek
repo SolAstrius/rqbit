@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Run scripts/mkv_peek.py against the in-cluster rqbit.
+#
+# rqbit's API is not reachable with plain basic auth from outside: its
+# IngressRoute puts authentik in front and injects the credential, and its
+# NetworkPolicy only admits traefik, flood-adapter, rutracker-mcp and annas-dl
+# on 3030. So the script runs inside one of those pods, piped in over stdin —
+# no image to build, nothing to install.
+#
+#   ./mkv-peek --all
+#   ./mkv-peek --torrent 951067a9b40a
+#   ./mkv-peek --all --json > mkv.jsonl
+set -euo pipefail
+
+NS="${MKV_PEEK_NS:-annas-mcp}"
+DEPLOY="${MKV_PEEK_DEPLOY:-deploy/annas-dl}"
+AUTH_ENV="${MKV_PEEK_AUTH_ENV:-ANNAS_DL_RQBIT_AUTH}"
+URL="${RQBIT_URL:-http://rqbit.media.svc.cluster.local:3030}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+exec kubectl -n "$NS" exec -i "$DEPLOY" -- sh -c \
+  "RQBIT_URL='$URL' RQBIT_AUTH=\"\$$AUTH_ENV\" python3 - $* " < "$HERE/mkv_peek.py"
