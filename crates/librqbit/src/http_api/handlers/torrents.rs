@@ -20,6 +20,7 @@ use crate::{
     api_error::WithStatusError,
     http_api::timeout::Timeout,
     http_api_types::TorrentAddQueryParams,
+    torrent_state::now_unix_secs,
     torrent_state::peer::stats::snapshot::{PeerStatsFilter, PeerStatsFilterState},
     type_aliases::BF,
 };
@@ -337,6 +338,34 @@ pub async fn h_torrent_action_update_only_files(
     state
         .api
         .api_torrent_action_update_only_files(idx, &req.only_files.into_iter().collect())
+        .await
+        .map(axum::Json)
+}
+
+#[derive(Deserialize)]
+pub struct UpdateExpiryRequest {
+    /// Absolute Unix timestamp (seconds). Null (or omitted) clears the expiry, committing a
+    /// provisional torrent permanently.
+    #[serde(default)]
+    expires_at: Option<u64>,
+    /// Convenience alternative to `expires_at`: expire this many seconds from now. Ignored
+    /// when `expires_at` is given.
+    #[serde(default)]
+    expire_after_secs: Option<u64>,
+}
+
+pub async fn h_torrent_action_update_expiry(
+    State(state): State<ApiState>,
+    Path(idx): Path<TorrentIdOrHash>,
+    axum::Json(req): axum::Json<UpdateExpiryRequest>,
+) -> Result<impl IntoResponse> {
+    let expires_at = req.expires_at.or_else(|| {
+        req.expire_after_secs
+            .map(|secs| now_unix_secs().saturating_add(secs))
+    });
+    state
+        .api
+        .api_torrent_action_update_expiry(idx, expires_at)
         .await
         .map(axum::Json)
 }

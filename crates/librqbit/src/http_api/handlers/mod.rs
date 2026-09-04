@@ -13,7 +13,7 @@ use axum::response::Redirect;
 
 use axum::{
     Router,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     response::IntoResponse,
     routing::{get, post},
 };
@@ -70,6 +70,7 @@ async fn h_api_root(State(state): State<ApiState>, parts: Parts) -> impl IntoRes
             "POST /torrents/{id_or_infohash}/add_peers": "Add peers (newline-delimited)",
             "POST /torrents/{id_or_infohash}/update_only_files": "Change the selection of files to download. You need to POST json of the following form {\"only_files\": [0, 1, 2]}",
             "POST /torrents/{id_or_infohash}/update_tags": "Set the torrent's tags/labels. POST json of the form {\"tags\": [\"foo\", \"bar\"]}",
+            "POST /torrents/{id_or_infohash}/update_expiry": "Set or clear when the session may remove this torrent by itself. POST {\"expires_at\": <unix seconds>} or {\"expire_after_secs\": N}; null clears it, committing a provisional torrent permanently.",
             "POST /rust_log": "Set RUST_LOG to this post launch (for debugging)",
         },
         "server": "rqbit",
@@ -79,6 +80,9 @@ async fn h_api_root(State(state): State<ApiState>, parts: Parts) -> impl IntoRes
 
     ([("Content-Type", "application/json")], axum::Json(json)).into_response()
 }
+
+/// Cap on a `.torrent` posted to `POST /torrents` as raw bytes. See the route.
+const TORRENT_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
 pub fn make_api_router(state: ApiState) -> Router {
     let mut api_router = Router::new()
@@ -91,7 +95,10 @@ pub fn make_api_router(state: ApiState) -> Router {
         .route("/torrents", get(torrents::h_torrents_list))
         .route("/torrents/{id}", get(torrents::h_torrent_details))
         .route("/torrents/{id}/haves", get(torrents::h_torrent_haves))
-        .route("/torrents/{id}/piece_map", get(torrents::h_torrent_piece_map))
+        .route(
+            "/torrents/{id}/piece_map",
+            get(torrents::h_torrent_piece_map),
+        )
         .route("/torrents/{id}/metadata", get(torrents::h_metadata))
         .route("/torrents/{id}/stats", get(torrents::h_torrent_stats_v0))
         .route("/torrents/{id}/stats/v1", get(torrents::h_torrent_stats_v1))
@@ -116,7 +123,18 @@ pub fn make_api_router(state: ApiState) -> Router {
 
     if !state.opts.read_only {
         api_router = api_router
-            .route("/torrents", post(torrents::h_torrents_post))
+            // A .torrent posted as raw bytes can be far larger than axum's
+            // 2 MB default: the piece hashes are small, but the FILE LIST is
+            // not, and archive collection torrents carry hundreds of thousands
+            // of entries. Anna's Archive ships ~3 MB ones routinely, and they
+            // came back as "Failed to buffer the request body: length limit
+            // exceeded" — a 413 that reads as a rejected torrent rather than a
+            // framework default. The body is buffered only for as long as it
+            // takes to parse.
+            .route(
+                "/torrents",
+                post(torrents::h_torrents_post).layer(DefaultBodyLimit::max(TORRENT_BODY_LIMIT)),
+            )
             .route(
                 "/torrents/limits",
                 post(configure::h_update_session_ratelimits),
@@ -144,6 +162,10 @@ pub fn make_api_router(state: ApiState) -> Router {
             .route(
                 "/torrents/{id}/update_tags",
                 post(torrents::h_torrent_action_update_tags),
+            )
+            .route(
+                "/torrents/{id}/update_expiry",
+                post(torrents::h_torrent_action_update_expiry),
             )
             .route("/torrents/{id}/add_peers", post(torrents::h_add_peers))
             .route("/torrents/create", post(torrents::h_create_torrent));

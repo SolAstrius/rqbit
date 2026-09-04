@@ -34,6 +34,11 @@ pub struct SerializedTorrent {
     tags: HashSet<String>,
     #[serde(default)]
     finished_at: Option<u64>,
+    // Persisted so a provisional torrent's expiry survives a restart rather than being
+    // renewed by it -- otherwise a session that restarts more often than the TTL would
+    // never expire anything, which is the exact failure this is meant to prevent.
+    #[serde(default)]
+    expires_at: Option<u64>,
 }
 
 impl SerializedTorrent {
@@ -69,6 +74,7 @@ impl SerializedTorrent {
                 Some(self.tags.into_iter().collect())
             },
             finished_at: self.finished_at,
+            expires_at: self.expires_at,
             ..Default::default()
         };
 
@@ -105,4 +111,53 @@ where
     D: Deserializer<'de>,
 {
     Id20::deserialize(deserializer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record_json(extra: &str) -> String {
+        format!(
+            r#"{{
+                "info_hash": "f182cdfda25dbf7720498a0446552795783b4971",
+                "trackers": [],
+                "output_folder": "/tmp/out",
+                "only_files": null,
+                "is_paused": false,
+                "tags": []{extra}
+            }}"#
+        )
+    }
+
+    /// Every session file written before expiries existed lacks the field entirely. Those
+    /// records must still load, as torrents that never expire -- a stricter requirement than
+    /// "it round-trips", and the one that decides whether an upgrade eats someone's session.
+    #[test]
+    fn deserializes_record_written_before_expiries_existed() {
+        let st: SerializedTorrent = serde_json::from_str(&record_json("")).unwrap();
+        assert_eq!(st.expires_at, None);
+        assert_eq!(st.finished_at, None);
+
+        let (_, opts) = st.into_add_torrent().unwrap();
+        assert_eq!(opts.expires_at, None);
+    }
+
+    #[test]
+    fn expiry_survives_a_round_trip_and_reaches_add_options() {
+        let st: SerializedTorrent =
+            serde_json::from_str(&record_json(r#", "expires_at": 1750000000"#)).unwrap();
+        assert_eq!(st.expires_at, Some(1750000000));
+
+        // Re-serializing and reading it back is what a restart actually does.
+        let reloaded: SerializedTorrent =
+            serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+        assert_eq!(reloaded.expires_at, Some(1750000000));
+
+        // The absolute instant must reach the session unchanged: if this were converted to
+        // a duration anywhere along the way, every restart would renew the expiry and a
+        // provisional torrent would outlive the crash it exists to survive.
+        let (_, opts) = reloaded.into_add_torrent().unwrap();
+        assert_eq!(opts.expires_at, Some(1750000000));
+    }
 }

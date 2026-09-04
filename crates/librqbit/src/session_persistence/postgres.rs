@@ -28,6 +28,7 @@ struct TorrentsTableRecord {
     is_paused: bool,
     tags: Option<Vec<String>>,
     finished_at: Option<i64>,
+    expires_at: Option<i64>,
 }
 
 impl TorrentsTableRecord {
@@ -45,6 +46,7 @@ impl TorrentsTableRecord {
                 is_paused: self.is_paused,
                 tags: self.tags.unwrap_or_default().into_iter().collect(),
                 finished_at: self.finished_at.map(|v| v as u64),
+                expires_at: self.expires_at.map(|v| v as u64),
             },
         ))
     }
@@ -86,6 +88,7 @@ impl PostgresSessionStorage {
         exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS have_bitfield BYTEA");
         exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS tags TEXT[]");
         exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS finished_at BIGINT");
+        exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS expires_at BIGINT");
 
         Ok(Self { pool })
     }
@@ -108,8 +111,8 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .as_ref()
             .map(|i| i.torrent_bytes.clone())
             .unwrap_or_default();
-        let q = "INSERT INTO torrents (id, info_hash, torrent_bytes, trackers, output_folder, only_files, is_paused, tags, finished_at)
-        VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        let q = "INSERT INTO torrents (id, info_hash, torrent_bytes, trackers, output_folder, only_files, is_paused, tags, finished_at, expires_at)
+        VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
         ON CONFLICT(id) DO NOTHING";
         sqlx::query(q)
             .bind::<i32>(id.try_into()?)
@@ -140,6 +143,7 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .bind(torrent.is_paused())
             .bind(torrent.tags().into_iter().collect::<Vec<String>>())
             .bind(torrent.finished_at().map(|v| v as i64))
+            .bind(torrent.expires_at().map(|v| v as i64))
             .execute(&self.pool)
             .await
             .context("error executing INSERT INTO torrents")?;
@@ -172,7 +176,7 @@ impl SessionPersistenceStore for PostgresSessionStorage {
         torrent: &ManagedTorrentHandle,
     ) -> anyhow::Result<()> {
         sqlx::query(
-            "UPDATE torrents SET only_files = $1, is_paused = $2, tags = $3, finished_at = $4 WHERE id = $5",
+            "UPDATE torrents SET only_files = $1, is_paused = $2, tags = $3, finished_at = $4, expires_at = $5 WHERE id = $6",
         )
             .bind(torrent.only_files().map(|v| {
                 v.into_iter()
@@ -182,6 +186,7 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .bind(torrent.is_paused())
             .bind(torrent.tags().into_iter().collect::<Vec<String>>())
             .bind(torrent.finished_at().map(|v| v as i64))
+            .bind(torrent.expires_at().map(|v| v as i64))
             .bind::<i32>(id.try_into()?)
             .execute(&self.pool)
             .await

@@ -1,0 +1,46 @@
+# Native (non-cross) image build for the in-cluster rqbit, ns media.
+#
+# docker/Dockerfile.xx cross-compiles with tonistiigi/xx and emits only the
+# binary; the buildx builder here (`k8s-amd64`) already IS linux/amd64, so the
+# cross machinery is pure cost. This does the same job in one file: a static
+# musl build with the webui, then the same scratch runtime as docker/Dockerfile.
+#
+#   docker buildx build --builder k8s-amd64 --platform linux/amd64 \
+#     -f docker/Dockerfile.k8s -t registry.sol.moe/rqbit:<tag> --push .
+FROM rust:alpine AS builder
+
+RUN apk update && apk add --no-cache clang lld npm pkgconf musl-dev gcc \
+    openssl-dev openssl-libs-static
+
+WORKDIR /src
+COPY / /src/
+
+ENV OPENSSL_STATIC=1
+ENV PROFILE_NAME=release-github
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --profile "${PROFILE_NAME}" -p rqbit && \
+    cp "target/${PROFILE_NAME}/rqbit" /bin/rqbit
+
+FROM scratch
+
+ADD https://curl.se/ca/cacert.pem /etc/ssl/cacerts.pem
+COPY --from=builder --chmod=755 /bin/rqbit /bin/rqbit
+
+WORKDIR /home/rqbit
+ENV HOME=/home/rqbit
+ENV XDG_DATA_HOME=/home/rqbit/db
+ENV XDG_CACHE_HOME=/home/rqbit/cache
+ENV SSL_CERT_FILE=/etc/ssl/cacerts.pem
+ENV RQBIT_HTTP_API_LISTEN_ADDR=0.0.0.0:3030
+ENV RQBIT_LISTEN_PORT=4240
+
+VOLUME /home/rqbit/db
+VOLUME /home/rqbit/cache
+VOLUME /home/rqbit/downloads
+
+EXPOSE 3030
+EXPOSE 4240
+CMD ["server", "start", "/home/rqbit/downloads"]
+ENTRYPOINT ["/bin/rqbit"]

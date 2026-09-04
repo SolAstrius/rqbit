@@ -175,6 +175,19 @@ impl TorrentIdOrHash {
 pub struct ApiTorrentListOpts {
     #[serde(default)]
     pub with_stats: bool,
+    /// Include `stats.file_progress` in each torrent's stats. Default true for
+    /// backwards compatibility, but a list view should pass `false`.
+    ///
+    /// `file_progress` carries ONE ENTRY PER FILE. On a session of ~900 mostly
+    /// multi-file torrents that is ~82k numbers and ~40% of the whole response
+    /// body, and no list consumer reads it — per-file progress belongs to
+    /// `GET /torrents/{id}/stats/v1`, which still always includes it.
+    #[serde(default = "default_true")]
+    pub file_progress: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Api {
@@ -202,7 +215,10 @@ impl Api {
     }
 
     pub fn api_torrent_list(&self) -> TorrentListResponse {
-        self.api_torrent_list_ext(ApiTorrentListOpts { with_stats: false })
+        self.api_torrent_list_ext(ApiTorrentListOpts {
+            with_stats: false,
+            file_progress: true,
+        })
     }
 
     pub fn api_torrent_list_ext(&self, opts: ApiTorrentListOpts) -> TorrentListResponse {
@@ -233,7 +249,11 @@ impl Api {
                         stats: None,
                     };
                     if opts.with_stats {
-                        r.stats = Some(mgr.stats());
+                        let mut stats = mgr.stats();
+                        if !opts.file_progress {
+                            stats.file_progress = Vec::new();
+                        }
+                        r.stats = Some(stats);
                     }
                     r
                 })
@@ -362,6 +382,23 @@ impl Api {
             .update_tags(&handle, tags)
             .await
             .context("error updating tags")?;
+        Ok(Default::default())
+    }
+
+    /// Set or clear when the session may remove this torrent on its own.
+    ///
+    /// `None` commits a provisional torrent permanently. See
+    /// [`crate::AddTorrentOptions::expires_at`].
+    pub async fn api_torrent_action_update_expiry(
+        &self,
+        idx: TorrentIdOrHash,
+        expires_at: Option<u64>,
+    ) -> Result<EmptyJsonResponse> {
+        let handle = self.mgr_handle(idx)?;
+        self.session
+            .update_expiry(&handle, expires_at)
+            .await
+            .context("error updating expiry")?;
         Ok(Default::default())
     }
 

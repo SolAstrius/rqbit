@@ -99,6 +99,16 @@ impl ManagedTorrentState {
     }
 }
 
+/// Seconds since the Unix epoch, saturating to 0 if the clock is before it. Used for the
+/// two wall-clock stamps a torrent carries (`finished_at`, `expires_at`), both of which are
+/// persisted and so cannot be monotonic-clock based.
+pub(crate) fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 pub(crate) struct ManagedTorrentLocked {
     // The torrent might not be in "paused" state technically,
     // but the intention might be for it to stay paused.
@@ -111,6 +121,17 @@ pub(crate) struct ManagedTorrentLocked {
     pub(crate) finished_at: Option<u64>,
     // Arbitrary user-assigned labels (e.g. categories for download-client integrations).
     pub(crate) tags: HashSet<String>,
+    // Unix timestamp (seconds) after which the session may remove this torrent on its own.
+    //
+    // For provisional torrents: something added only to be inspected (resolve its metadata,
+    // `peek` a range out of it) where nobody has yet decided to keep it. Without this the
+    // decision to keep or drop rests entirely on whoever added the torrent still being alive
+    // to make it -- and a client that crashes between "add" and "decide" leaks the torrent
+    // into the session forever, indistinguishable from one that was deliberately retained.
+    //
+    // None means "keep until told otherwise", which stays the default for every existing
+    // caller. Clearing it (see `set_expires_at`) is how a provisional torrent is committed.
+    pub(crate) expires_at: Option<u64>,
 }
 
 #[derive(Default)]
@@ -309,6 +330,23 @@ impl ManagedTorrent {
             return false;
         }
         g.finished_at = Some(now_unix_secs);
+        true
+    }
+
+    /// Unix timestamp (seconds) after which the session may remove this torrent by itself,
+    /// if one was set. See [`ManagedTorrentLocked::expires_at`].
+    pub fn expires_at(&self) -> Option<u64> {
+        self.locked.read().expires_at
+    }
+
+    /// Set or clear this torrent's expiry. `None` clears it, which is how a provisional
+    /// torrent is committed to permanently. Returns true if the value changed.
+    pub fn set_expires_at(&self, expires_at: Option<u64>) -> bool {
+        let mut g = self.locked.write();
+        if g.expires_at == expires_at {
+            return false;
+        }
+        g.expires_at = expires_at;
         true
     }
 
@@ -578,6 +616,7 @@ impl ManagedTorrent {
             ratio: 0.0,
             eta_seconds: None,
             finished_at: None,
+            expires_at: None,
             peek_pieces: self.shared.peek.len(),
             live: None,
         };
@@ -635,7 +674,11 @@ impl ManagedTorrent {
             .as_ref()
             .and_then(|l| l.time_remaining.as_ref())
             .map(|t| t.as_secs());
-        resp.finished_at = self.locked.read().finished_at;
+        {
+            let g = self.locked.read();
+            resp.finished_at = g.finished_at;
+            resp.expires_at = g.expires_at;
+        }
         // Vacuous completion: nothing was asked for, so nothing is missing.
         // Flagged rather than left for the renderer to infer from a 0.
         resp.nothing_selected = resp.total_bytes == 0 && resp.torrent_bytes > 0;
@@ -781,11 +824,7 @@ fn spawn_completion_watcher(
             let Some(state) = state.upgrade() else {
                 return Ok(());
             };
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if state.set_finished_at_if_unset(now) {
+            if state.set_finished_at_if_unset(now_unix_secs()) {
                 session.try_update_persistence_metadata(&state).await;
             }
             Ok(())

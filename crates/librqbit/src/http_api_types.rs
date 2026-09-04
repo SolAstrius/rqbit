@@ -3,7 +3,7 @@ use std::{net::SocketAddr, str::FromStr, time::Duration};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
-use crate::{AddTorrentOptions, PeerConnectionOptions};
+use crate::{AddTorrentOptions, PeerConnectionOptions, torrent_state::now_unix_secs};
 
 pub struct OnlyFiles(Vec<usize>);
 pub struct InitialPeers(pub Vec<SocketAddr>);
@@ -23,6 +23,16 @@ pub struct TorrentAddQueryParams {
     // Will force interpreting the content as a URL.
     pub is_url: Option<bool>,
     pub list_only: Option<bool>,
+    /// Add the torrent provisionally: if nothing clears its expiry within this many seconds,
+    /// the session removes it (and its files) by itself.
+    ///
+    /// For inspect-then-commit, where a torrent is added only so its metadata can be resolved
+    /// or a range `peek`ed, and the caller may die before deciding whether to keep it. Commit
+    /// with `POST /torrents/{id}/update_expiry` and a null expiry.
+    ///
+    /// Relative here because a caller knows how long it needs, not what the server's clock
+    /// reads; it is resolved to an absolute instant on arrival so a restart cannot renew it.
+    pub expire_after_secs: Option<u64>,
 }
 
 impl Serialize for OnlyFiles {
@@ -100,6 +110,9 @@ impl TorrentAddQueryParams {
             sub_folder: self.sub_folder,
             list_only: self.list_only.unwrap_or(false),
             initial_peers: self.initial_peers.map(|i| i.0),
+            expires_at: self
+                .expire_after_secs
+                .map(|secs| now_unix_secs().saturating_add(secs)),
             peer_opts: Some(PeerConnectionOptions {
                 connect_timeout: self.peer_connect_timeout.map(Duration::from_secs),
                 read_write_timeout: self.peer_read_write_timeout.map(Duration::from_secs),

@@ -150,6 +150,7 @@ impl JsonSessionPersistenceStore {
             output_folder: torrent.shared().options.output_folder.clone(),
             tags: torrent.tags(),
             finished_at: torrent.finished_at(),
+            expires_at: torrent.expires_at(),
         };
 
         let torrent_bytes = torrent

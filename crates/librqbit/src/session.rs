@@ -36,7 +36,7 @@ use crate::{
     },
     torrent_state::{
         ManagedTorrentHandle, ManagedTorrentLocked, ManagedTorrentOptions, ManagedTorrentState,
-        TorrentMetadata, TorrentStateLive, initializing::TorrentStateInitializing,
+        TorrentMetadata, TorrentStateLive, initializing::TorrentStateInitializing, now_unix_secs,
     },
     type_aliases::{BoxAsyncReadVectored, BoxAsyncWrite, PeerStream},
 };
@@ -73,6 +73,11 @@ use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
 use tracker_comms::{TrackerComms, TrackerResolveCache, UdpTrackerClient};
 
 pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
+
+/// How often the session looks for torrents whose expiry has lapsed. Expiries are set in
+/// minutes (a client inspecting a torrent before committing to it), so this only has to be
+/// small relative to that; the sweep itself is a read of the torrent map.
+const EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
 
 pub type TorrentId = usize;
 
@@ -337,6 +342,18 @@ pub struct AddTorrentOptions {
     /// Used to restore the session from serialized state.
     #[serde(default)]
     pub finished_at: Option<u64>,
+
+    /// Unix timestamp (seconds) after which the session may remove this torrent by itself.
+    ///
+    /// Add a torrent with this set when it is *provisional* -- added only so it can be
+    /// inspected (metadata resolved, a range `peek`ed) before anyone commits to keeping it.
+    /// If the decision never arrives the session drops it instead of retaining it forever.
+    /// Clear it with [`Session::update_expiry`] to commit the torrent permanently.
+    ///
+    /// Absolute rather than a duration so it survives a restart without the clock resetting:
+    /// a torrent reloaded from persistence expires at the instant it was always going to.
+    #[serde(default)]
+    pub expires_at: Option<u64>,
 }
 
 pub struct ListOnlyResponse {
@@ -1077,6 +1094,7 @@ impl Session {
             }
 
             session.start_speed_estimator_updater();
+            session.start_expiry_sweeper();
 
             Ok(session)
         }
@@ -1676,6 +1694,7 @@ impl Session {
                     only_files,
                     finished_at: opts.finished_at,
                     tags: opts.tags.clone().unwrap_or_default().into_iter().collect(),
+                    expires_at: opts.expires_at,
                 }),
                 state_change_notify: Notify::new(),
                 shared: minfo,
@@ -1931,6 +1950,69 @@ impl Session {
         tags: HashSet<String>,
     ) -> anyhow::Result<()> {
         if handle.set_tags(tags) {
+            self.try_update_persistence_metadata(handle).await;
+        }
+        Ok(())
+    }
+
+    /// Set or clear when the session may remove this torrent on its own.
+    ///
+    /// `None` commits a provisional torrent permanently -- the sweep will no longer consider
+    /// it. This is the second half of inspect-then-commit: add with an expiry, read what you
+    /// need, then either clear the expiry to keep it or just let it lapse.
+    /// Remove every torrent whose expiry has passed.
+    ///
+    /// Files are deleted along with the torrent: an expiry that lapsed means nobody ever
+    /// committed to keeping this, and leaving its partial data on disk is precisely the
+    /// litter the mechanism exists to prevent. In the canonical case -- added with nothing
+    /// selected purely so it could be inspected -- there is nothing on disk to delete.
+    async fn sweep_expired_torrents(self: &Arc<Self>) {
+        let now = now_unix_secs();
+
+        // Collect before deleting: `delete` takes the same lock this iterates under.
+        let expired: Vec<(TorrentId, Id20)> = self
+            .db
+            .read()
+            .torrents
+            .iter()
+            .filter(|(_, handle)| handle.expires_at().is_some_and(|e| e <= now))
+            .map(|(id, handle)| (*id, handle.info_hash()))
+            .collect();
+
+        for (id, info_hash) in expired {
+            match self.delete(id.into(), true).await {
+                Ok(()) => info!(id, ?info_hash, "removed expired torrent"),
+                // Losing one sweep is not fatal - the next tick retries, and the torrent
+                // stays expired until it succeeds.
+                Err(e) => warn!(id, ?info_hash, "error removing expired torrent: {e:#}"),
+            }
+        }
+    }
+
+    pub(crate) fn start_expiry_sweeper(self: &Arc<Self>) {
+        self.spawn(
+            debug_span!(parent: self.rs(), "expiry_sweeper"),
+            "expiry_sweeper",
+            {
+                let s = Arc::downgrade(self);
+                async move {
+                    let mut i = tokio::time::interval(EXPIRY_SWEEP_INTERVAL);
+                    loop {
+                        i.tick().await;
+                        let s = s.upgrade().context("session is dead")?;
+                        s.sweep_expired_torrents().await;
+                    }
+                }
+            },
+        )
+    }
+
+    pub async fn update_expiry(
+        self: &Arc<Self>,
+        handle: &ManagedTorrentHandle,
+        expires_at: Option<u64>,
+    ) -> anyhow::Result<()> {
+        if handle.set_expires_at(expires_at) {
             self.try_update_persistence_metadata(handle).await;
         }
         Ok(())

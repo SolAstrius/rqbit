@@ -104,6 +104,11 @@ pub struct TorrentStats {
     /// Enables seed-time based removal in downstream clients.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<u64>,
+    /// Unix timestamp (seconds) after which the session removes this torrent by itself, if
+    /// an expiry was set. Present only on provisional torrents -- something added to be
+    /// inspected before anyone committed to keeping it. Absent once committed (or never set).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
     /// Number of pieces with an outstanding sparse read (torrent_state::peek).
     /// Peeked bytes deliberately do NOT move progress_bytes or file_progress —
     /// they are unverified and are never counted as downloaded — so without
