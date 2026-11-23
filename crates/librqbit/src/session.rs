@@ -648,7 +648,8 @@ impl Session {
             let proxy_config = match proxy_url.as_ref() {
                 Some(pu) => Some(
                     SocksProxyConfig::parse(pu)
-                        .with_context(|| format!("error parsing proxy url {pu}"))?,
+                        .with_context(|| format!("error parsing proxy url {pu}"))?
+                        .with_ipv4_only(opts.ipv4_only),
                 ),
                 None => None,
             };

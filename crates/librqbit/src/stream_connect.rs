@@ -79,6 +79,9 @@ pub(crate) struct SocksProxyConfig {
     pub host: String,
     pub port: u16,
     pub username_password: Option<(String, String)>,
+    /// The proxy's exit has no IPv6 (session `ipv4_only`): UDP datagrams to
+    /// IPv6 targets are dropped locally instead of being handed to the relay.
+    pub ipv4_only: bool,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -114,7 +117,45 @@ impl SocksProxyConfig {
             host: host.to_owned(),
             port,
             username_password: up,
+            ipv4_only: false,
         })
+    }
+
+    pub fn with_ipv4_only(mut self, ipv4_only: bool) -> Self {
+        self.ipv4_only = ipv4_only;
+        self
+    }
+
+    // Why a UDP datagram to `target` must not be handed to the relay, if it
+    // must not. The relay can only send to the public internet from its own
+    // exit, so a private/loopback/multicast target is never reachable through
+    // it, and an IPv6 one is not when the exit is IPv4-only. Such datagrams
+    // still come up all the time (DHT nodes advertising LAN or v6 addresses,
+    // dual-stack trackers), and a relay may treat one it cannot send as fatal
+    // to the whole association (gost did, until 41042c0 of our fork), so they
+    // are refused here instead.
+    fn udp_unsendable(&self, target: SocketAddr) -> Option<&'static str> {
+        match target {
+            SocketAddr::V4(a) if !is_global_v4(*a.ip()) => Some("non-routable IPv4 target"),
+            SocketAddr::V4(a) if a.port() == 0 => Some("port 0"),
+            SocketAddr::V4(_) => None,
+            // Framed as ATYP 4 even when v4-mapped, so still IPv6 to the relay.
+            SocketAddr::V6(_) if self.ipv4_only => {
+                Some("IPv6 target and the proxy exit is IPv4-only")
+            }
+            SocketAddr::V6(a) => {
+                if let Some(v4) = a.ip().to_ipv4_mapped() {
+                    return self.udp_unsendable(SocketAddr::from((v4, a.port())));
+                }
+                if !is_global_v6(*a.ip()) {
+                    Some("non-routable IPv6 target")
+                } else if a.port() == 0 {
+                    Some("port 0")
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     async fn resolve_proxy_addr(&self) -> Result<SocketAddr> {
@@ -295,6 +336,29 @@ fn write_socks5_udp_header(buf: &mut Vec<u8>, target: SocketAddr) {
     buf.extend_from_slice(&target.port().to_be_bytes());
 }
 
+// Ipv4Addr::is_global is unstable; this is its definition (RFC 6890 special-
+// purpose registry), minus the two /32 anycast exceptions inside 192.0.0.0/24.
+fn is_global_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(a == 0                                    // "this network"
+        || ip.is_private()                      // 10/8, 172.16/12, 192.168/16
+        || (a == 100 && (b & 0xc0) == 64)       // 100.64/10 shared (CGNAT)
+        || ip.is_loopback()                     // 127/8
+        || ip.is_link_local()                   // 169.254/16
+        || (a == 192 && b == 0 && c == 0)       // 192.0.0/24 protocol assignments
+        || ip.is_documentation()                // TEST-NET-1/2/3
+        || (a == 198 && (b & 0xfe) == 18)       // 198.18/15 benchmarking
+        || a >= 224) // multicast 224/4, reserved 240/4, broadcast
+}
+
+// Ipv6Addr::is_global is unstable too. Coarser than std's: only global unicast
+// 2000::/3 counts, minus documentation 2001:db8::/32. Everything a public relay
+// could reach lives there; ULA, link-local, multicast and the rest do not.
+fn is_global_v6(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    (s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && s[1] == 0x0db8)
+}
+
 fn socks_err_to_io(e: fast_socks5::SocksError) -> std::io::Error {
     std::io::Error::other(e)
 }
@@ -416,6 +480,15 @@ impl SocksUdpSocket {
 
     async fn do_send_to(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
         use std::sync::atomic::Ordering;
+        // Refused locally: fails just this send (the DHT/tracker request
+        // errors at once instead of timing out) and, unlike a relay error,
+        // says nothing about the association's health, so no reassociation.
+        if let Some(why) = self.proxy.udp_unsendable(target) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!("not relaying UDP to {target} over SOCKS5: {why}"),
+            ));
+        }
         let res = {
             let g = self.inner.read().await;
             g.send_to(buf, target).await
@@ -616,6 +689,12 @@ impl SocksUtpTransport {
         target: SocketAddr,
         fill_payload: impl FnOnce(&mut Vec<u8>) -> usize,
     ) -> Poll<std::io::Result<usize>> {
+        if let Some(why) = self.proxy.udp_unsendable(target) {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!("not relaying uTP to {target} over SOCKS5: {why}"),
+            )));
+        }
         SOCKS_FRAME_BUF.with(|cell| {
             let mut frame = cell.borrow_mut();
             frame.clear();
@@ -1087,6 +1166,56 @@ mod tests {
             write_socks5_udp_header(&mut buf, addr);
             let expected = fast_socks5::new_udp_header(addr).unwrap();
             assert_eq!(buf, expected, "header mismatch for {addr}");
+        }
+    }
+
+    #[test]
+    fn udp_targets_the_relay_cannot_reach_are_refused() {
+        let v4 = super::SocksProxyConfig::parse("socks5://proxy:1080")
+            .unwrap()
+            .with_ipv4_only(true);
+        let dual = v4.clone().with_ipv4_only(false);
+        let refused = |c: &super::SocksProxyConfig, s: &str| {
+            c.udp_unsendable(s.parse::<SocketAddr>().unwrap()).is_some()
+        };
+        for s in [
+            "67.215.246.10:6881",
+            "93.158.213.92:1337",
+            "104.28.254.1:51413",
+        ] {
+            assert!(!refused(&v4, s), "{s} should be relayed");
+        }
+        for s in [
+            "10.1.2.3:6881",
+            "172.20.0.1:6881",
+            "192.168.1.5:6881",
+            "100.70.0.1:6881",
+            "127.0.0.1:6881",
+            "169.254.1.1:6881",
+            "0.1.2.3:6881",
+            "224.0.0.1:6881",
+            "255.255.255.255:6881",
+            "198.19.0.1:6881",
+            "8.8.8.8:0",
+        ] {
+            assert!(
+                refused(&v4, s) && refused(&dual, s),
+                "{s} should be refused"
+            );
+        }
+        // IPv6: all refused on an IPv4-only exit; on a dual-stack one, global only.
+        for s in ["[2a01:4f9::1]:6881", "[::ffff:8.8.8.8]:6881"] {
+            assert!(refused(&v4, s), "{s} should be refused when ipv4_only");
+            assert!(!refused(&dual, s), "{s} should be relayed when dual-stack");
+        }
+        for s in [
+            "[fd00::1]:6881",
+            "[fe80::1]:6881",
+            "[::1]:6881",
+            "[2001:db8::1]:6881",
+            "[::ffff:10.0.0.1]:6881",
+        ] {
+            assert!(refused(&dual, s), "{s} should be refused");
         }
     }
 }
