@@ -160,7 +160,7 @@ impl SessionPersistenceStore for PostgresSessionStorage {
     }
 
     async fn get(&self, id: TorrentId) -> anyhow::Result<SerializedTorrent> {
-        let row = sqlx::query_as::<_, TorrentsTableRecord>("SELECT * FROM torrents WHERE id = ?")
+        let row = sqlx::query_as::<_, TorrentsTableRecord>("SELECT * FROM torrents WHERE id = $1")
             .bind::<i32>(id.try_into()?)
             .fetch_one(&self.pool)
             .await
