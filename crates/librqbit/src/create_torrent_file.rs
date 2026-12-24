@@ -155,7 +155,8 @@ async fn create_torrent_raw<'a>(
         }
     }
 
-    if remaining_piece_length > 0 && length > 0 {
+    // The last piece is incomplete, i.e. wasn't hashed in the loop above.
+    if remaining_piece_length < piece_length {
         piece_hashes.extend_from_slice(&piece_checksum.finish());
     }
     Ok(CreateTorrentRawResult {
@@ -267,5 +268,31 @@ mod tests {
 
         let deserialized = torrent_from_bytes(&bytes).unwrap();
         assert_eq!(torrent.info_hash(), deserialized.info_hash);
+    }
+
+    #[tokio::test]
+    async fn test_piece_count() {
+        const PIECE: usize = 16384;
+        for (sizes, expected_pieces) in [
+            (&[PIECE][..], 1),
+            (&[PIECE + 1][..], 2),
+            // Whichever order they are walked in, one of these ends with an empty file.
+            (&[10, 0][..], 1),
+            (&[0, 10][..], 1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            for (id, size) in sizes.iter().enumerate() {
+                std::fs::write(dir.path().join(id.to_string()), vec![1u8; *size]).unwrap();
+            }
+            let options = crate::CreateTorrentOptions {
+                piece_length: Some(PIECE as u32),
+                ..Default::default()
+            };
+            let torrent = create_torrent(dir.path(), options, &BlockingSpawner::new(1))
+                .await
+                .unwrap();
+            let hashes = torrent.as_info().info.data.pieces.as_ref().len();
+            assert_eq!(hashes, expected_pieces * 20, "{sizes:?}");
+        }
     }
 }
