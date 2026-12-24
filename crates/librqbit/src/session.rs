@@ -1969,11 +1969,6 @@ impl Session {
         Ok(())
     }
 
-    /// Set or clear when the session may remove this torrent on its own.
-    ///
-    /// `None` commits a provisional torrent permanently -- the sweep will no longer consider
-    /// it. This is the second half of inspect-then-commit: add with an expiry, read what you
-    /// need, then either clear the expiry to keep it or just let it lapse.
     /// Remove every torrent whose expiry has passed.
     ///
     /// Files are deleted along with the torrent: an expiry that lapsed means nobody ever
@@ -1984,20 +1979,24 @@ impl Session {
         let now = now_unix_secs();
 
         // Collect before deleting: `delete` takes the same lock this iterates under.
-        let expired: Vec<(TorrentId, Id20)> = self
+        let expired: Vec<ManagedTorrentHandle> = self
             .db
             .read()
             .torrents
-            .iter()
-            .filter(|(_, handle)| handle.expires_at().is_some_and(|e| e <= now))
-            .map(|(id, handle)| (*id, handle.info_hash()))
+            .values()
+            .filter(|handle| handle.expires_at().is_some_and(|e| e <= now))
+            .cloned()
             .collect();
 
-        for (id, info_hash) in expired {
+        for handle in expired {
+            // The expiry may have been cleared or extended while earlier deletions ran, and
+            // deleting removes files, so check again.
+            if handle.expires_at().is_none_or(|e| e > now) {
+                continue;
+            }
+            let (id, info_hash) = (handle.id(), handle.info_hash());
             match self.delete(id.into(), true).await {
                 Ok(()) => info!(id, ?info_hash, "removed expired torrent"),
-                // Losing one sweep is not fatal - the next tick retries, and the torrent
-                // stays expired until it succeeds.
                 Err(e) => warn!(id, ?info_hash, "error removing expired torrent: {e:#}"),
             }
         }
@@ -2021,6 +2020,11 @@ impl Session {
         )
     }
 
+    /// Set or clear when the session may remove this torrent on its own.
+    ///
+    /// `None` commits a provisional torrent permanently -- the sweep will no longer consider
+    /// it. This is the second half of inspect-then-commit: add with an expiry, read what you
+    /// need, then either clear the expiry to keep it or just let it lapse.
     pub async fn update_expiry(
         self: &Arc<Self>,
         handle: &ManagedTorrentHandle,
