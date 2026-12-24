@@ -452,7 +452,7 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
             self.callbacks.on_request_end(self, id, addr, &response);
         }
 
-        let response = match self.dht.request(self.request.clone(), addr).await {
+        let response = match response {
             Ok(ResponseOrError::Response(r)) => r,
             Ok(ResponseOrError::Error(e)) => {
                 debug!("error response: {e:?}");
@@ -1214,7 +1214,15 @@ impl DhtWorker {
             // the SOCKS5 (fast-socks5) path panic when a relayed datagram exceeds it.
             let mut buf = vec![0u8; 65536];
             loop {
-                let (size, addr) = socket.recv_from(&mut buf).await.map_err(Error::Recv)?;
+                let (size, addr) = match socket.recv_from(&mut buf).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        // Returning would stop the DHT for good.
+                        debug!("error receiving: {e:#}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
                 match bprotocol::deserialize_message::<ByteBufOwned>(&buf[..size]) {
                     Ok(msg) => match output_tx.send((msg, addr)).await {
                         Ok(_) => {}
@@ -1436,5 +1444,84 @@ impl FromSocketAddr for SocketAddrV6 {
             SocketAddr::V6(a) => Some(a),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Replies to every request with an empty response, and counts them.
+    struct ReplyingSocket {
+        node: SocketAddr,
+        requests: Arc<AtomicUsize>,
+        tx: UnboundedSender<Vec<u8>>,
+        rx: tokio::sync::Mutex<UnboundedReceiver<Vec<u8>>>,
+    }
+
+    impl DhtSocket for ReplyingSocket {
+        fn send_to<'a>(
+            &'a self,
+            buf: &'a [u8],
+            _target: SocketAddr,
+        ) -> BoxFuture<'a, std::io::Result<usize>> {
+            async move {
+                self.requests.fetch_add(1, Ordering::Relaxed);
+                let msg = bprotocol::deserialize_message::<ByteBufOwned>(buf).unwrap();
+                let mut reply = Vec::new();
+                bprotocol::serialize_message(
+                    &mut reply,
+                    msg.transaction_id,
+                    None,
+                    None,
+                    MessageKind::Response(Response {
+                        id: Id20::new([1; 20]),
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+                self.tx.send(reply).unwrap();
+                Ok(buf.len())
+            }
+            .boxed()
+        }
+
+        fn recv_from<'a>(
+            &'a self,
+            buf: &'a mut [u8],
+        ) -> BoxFuture<'a, std::io::Result<(usize, SocketAddr)>> {
+            async move {
+                let msg = self.rx.lock().await.recv().await.unwrap();
+                buf[..msg.len()].copy_from_slice(&msg);
+                Ok((msg.len(), self.node))
+            }
+            .boxed()
+        }
+
+        fn bind_addr(&self) -> SocketAddr {
+            "127.0.0.1:1".parse().unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn each_node_is_queried_once() {
+        let node = "127.0.0.1:6881";
+        let requests = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = unbounded_channel();
+        let _dht = DhtState::with_config(DhtConfig {
+            bootstrap_addrs: Some(vec![node.to_owned()]),
+            socket: Some(Box::new(ReplyingSocket {
+                node: node.parse().unwrap(),
+                requests: requests.clone(),
+                tx,
+                rx: tokio::sync::Mutex::new(rx),
+            })),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
     }
 }
