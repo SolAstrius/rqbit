@@ -107,6 +107,10 @@ impl SessionDatabase {
     fn add_torrent(&mut self, torrent: ManagedTorrentHandle, id: TorrentId) {
         self.torrents.insert(id, torrent);
     }
+
+    fn get_by_info_hash(&self, info_hash: Id20) -> Option<&ManagedTorrentHandle> {
+        self.torrents.values().find(|t| t.info_hash() == info_hash)
+    }
 }
 
 /// Re-opens the startup peer gate when dropped, so the gate can never stay closed
@@ -122,6 +126,9 @@ impl Drop for OpenLatchOnDrop {
 pub struct Session {
     // Core state and services
     pub(crate) db: RwLock<SessionDatabase>,
+    // Serializes adding torrents, so that storage can be initialized (disk I/O) between the
+    // duplicate check and the insert without holding the "db" lock.
+    add_lock: tokio::sync::Mutex<()>,
     next_id: AtomicUsize,
     pub(crate) bitv_factory: Arc<dyn BitVFactory>,
     pub(crate) trust_fastresume: bool,
@@ -934,6 +941,7 @@ impl Session {
                 output_folder: default_output_folder,
                 next_id: AtomicUsize::new(0),
                 db: RwLock::new(Default::default()),
+                add_lock: tokio::sync::Mutex::new(()),
                 _cancellation_token_drop_guard: token.clone().drop_guard(),
                 cancellation_token: token,
                 // Prefer the STUN-discovered uTP-over-SOCKS external port so peers/
@@ -1214,19 +1222,19 @@ impl Session {
             bail!("seems like we are connecting to ourselves, ignoring");
         }
 
-        let (id, torrent) = self
+        let torrent = self
             .db
             .read()
-            .torrents
-            .iter()
-            .find(|(_, t)| t.info_hash() == h.info_hash)
-            .map(|(id, t)| (*id, t.clone()))
+            .get_by_info_hash(h.info_hash)
+            .cloned()
             .with_context(|| format!("didn't find a matching torrent {:?}", h.info_hash))?;
 
         let live = torrent
             .live_wait_initializing(Duration::from_secs(5))
             .await
-            .with_context(|| format!("torrent {id} is not live, ignoring connection"))?;
+            .with_context(|| {
+                format!("torrent {} is not live, ignoring connection", torrent.id())
+            })?;
 
         Ok((
             live,
@@ -1658,15 +1666,15 @@ impl Session {
         let _permit = self.spawner.semaphore().acquire_owned().await?;
 
         let (managed_torrent, metadata) = {
-            let mut g = self.db.write();
-            if let Some((id, handle)) = g.torrents.iter().find_map(|(eid, t)| {
-                if t.info_hash() == info_hash || *eid == id {
-                    Some((*eid, t.clone()))
-                } else {
-                    None
-                }
-            }) {
-                return Ok(AddTorrentResponse::AlreadyManaged(id, handle));
+            let _add_guard = self.add_lock.lock().await;
+            let existing = {
+                let g = self.db.read();
+                g.get_by_info_hash(info_hash)
+                    .or_else(|| g.torrents.get(&id))
+                    .cloned()
+            };
+            if let Some(handle) = existing {
+                return Ok(AddTorrentResponse::AlreadyManaged(handle.id(), handle));
             }
 
             let span = debug_span!(parent: self.rs(), "torrent", id);
@@ -1723,7 +1731,7 @@ impl Session {
                 metadata: ArcSwapOption::new(Some(metadata.clone())),
             });
 
-            g.add_torrent(handle.clone(), id);
+            self.db.write().add_torrent(handle.clone(), id);
             (handle, metadata)
         };
 
@@ -1750,13 +1758,7 @@ impl Session {
     pub fn get(&self, id: TorrentIdOrHash) -> Option<ManagedTorrentHandle> {
         match id {
             TorrentIdOrHash::Id(id) => self.db.read().torrents.get(&id).cloned(),
-            TorrentIdOrHash::Hash(id) => self.db.read().torrents.iter().find_map(|(_, v)| {
-                if v.info_hash() == id {
-                    Some(v.clone())
-                } else {
-                    None
-                }
-            }),
+            TorrentIdOrHash::Hash(h) => self.db.read().get_by_info_hash(h).cloned(),
         }
     }
 
@@ -1766,15 +1768,8 @@ impl Session {
             TorrentIdOrHash::Hash(h) => self
                 .db
                 .read()
-                .torrents
-                .values()
-                .find_map(|v| {
-                    if v.info_hash() == h {
-                        Some(v.id())
-                    } else {
-                        None
-                    }
-                })
+                .get_by_info_hash(h)
+                .map(|t| t.id())
                 .context("no such torrent in db")?,
         };
         let removed = self
@@ -2192,14 +2187,7 @@ struct PeerRxTorrentInfo {
 
 impl tracker_comms::TorrentStatsProvider for PeerRxTorrentInfo {
     fn get(&self) -> tracker_comms::TrackerCommsStats {
-        let mt = self.session.with_torrents(|torrents| {
-            for (_, mt) in torrents {
-                if mt.info_hash() == self.info_hash {
-                    return Some(mt.clone());
-                }
-            }
-            None
-        });
+        let mt = self.session.get(TorrentIdOrHash::Hash(self.info_hash));
         let mt = match mt {
             Some(mt) => mt,
             None => {
