@@ -396,10 +396,14 @@ impl ManagedTorrent {
             }
             let start = file_abs + off;
             let range = lengths.iter_pieces_within_offset(start, len);
-            if wanted
-                .iter()
-                .any(|p| range.contains(&p.get()) && self.shared.peek.wanted_chunks(*p).is_some_and(|c| !c.is_empty()))
-            {
+            if wanted.iter().any(|p| {
+                range.contains(&p.get())
+                    && self
+                        .shared
+                        .peek
+                        .wanted_chunks(*p)
+                        .is_some_and(|c| !c.is_empty())
+            }) {
                 return Ok(false);
             }
         }
@@ -419,7 +423,9 @@ impl ManagedTorrent {
         let range = lengths.iter_pieces_within_offset(file_abs + off, len);
         self.with_chunk_tracker(|ct| {
             let have = ct.get_have_pieces().as_slice();
-            range.clone().all(|p| have.get(p as usize).map(|b| *b).unwrap_or(false))
+            range
+                .clone()
+                .all(|p| have.get(p as usize).map(|b| *b).unwrap_or(false))
         })
     }
 }

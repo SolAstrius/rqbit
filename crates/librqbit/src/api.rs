@@ -243,6 +243,7 @@ impl Api {
                             .into_owned(),
                         total_pieces,
                         tags: mgr.tags().into_iter().collect(),
+                        added_at: Some(mgr.shared().added_at),
 
                         // These will be filled in /details and /stats endpoints
                         files: None,
@@ -282,6 +283,7 @@ impl Api {
             output_folder,
         )?;
         details.tags = handle.tags().into_iter().collect();
+        details.added_at = Some(handle.shared().added_at);
         Ok(details)
     }
 
@@ -581,6 +583,99 @@ impl Api {
         })?)
     }
 
+    /// This torrent's rate limits. Independent of the session-wide ones, which
+    /// apply on top: a chunk waits for both.
+    pub fn api_torrent_limits_get(
+        &self,
+        idx: TorrentIdOrHash,
+    ) -> Result<crate::limits::LimitsConfig> {
+        Ok(self.mgr_handle(idx)?.shared().ratelimits.get_config())
+    }
+
+    /// Set this torrent's rate limits. Takes effect immediately, whether the
+    /// torrent is live or paused, and survives a restart.
+    pub async fn api_torrent_limits_set(
+        &self,
+        idx: TorrentIdOrHash,
+        limits: crate::limits::LimitsConfig,
+    ) -> Result<EmptyJsonResponse> {
+        let handle = self.mgr_handle(idx)?;
+        self.session
+            .update_ratelimits(&handle, limits)
+            .await
+            .context("error updating ratelimits")?;
+        Ok(Default::default())
+    }
+
+    /// The order files are downloaded in, as file indices. `None` means the
+    /// default (by name).
+    pub fn api_torrent_file_priorities_get(
+        &self,
+        idx: TorrentIdOrHash,
+    ) -> Result<Option<Vec<usize>>> {
+        Ok(self.mgr_handle(idx)?.file_priorities())
+    }
+
+    /// Replace the file download order. Every index must be a valid file, and
+    /// each may appear once — a malformed order would silently starve files
+    /// rather than fail, so it is rejected rather than sanitised.
+    pub async fn api_torrent_file_priorities_set(
+        &self,
+        idx: TorrentIdOrHash,
+        order: Option<Vec<usize>>,
+    ) -> Result<EmptyJsonResponse> {
+        let handle = self.mgr_handle(idx)?;
+        if let Some(order) = order.as_ref() {
+            let n = handle
+                .metadata
+                .load()
+                .as_ref()
+                .map(|m| m.file_infos.len())
+                .ok_or("torrent metadata not resolved yet")
+                .with_status(StatusCode::CONFLICT)?;
+            let mut seen = vec![false; n];
+            for &i in order {
+                let slot = seen
+                    .get_mut(i)
+                    .ok_or("file index out of range")
+                    .with_status(StatusCode::BAD_REQUEST)?;
+                if *slot {
+                    Err("duplicate file index").with_status(StatusCode::BAD_REQUEST)?;
+                }
+                *slot = true;
+            }
+            if order.len() != n {
+                Err("order must list every file exactly once")
+                    .with_status(StatusCode::BAD_REQUEST)?;
+            }
+        }
+        self.session
+            .update_file_priorities(&handle, order)
+            .await
+            .context("error updating file priorities")?;
+        Ok(Default::default())
+    }
+
+    /// Per-piece fill fraction (0..=255). See [`ChunkTracker::piece_fill`].
+    pub fn api_piece_fill(&self, idx: TorrentIdOrHash) -> Result<Vec<u8>> {
+        Ok(self
+            .mgr_handle(idx)?
+            .with_chunk_tracker(|chunks| chunks.piece_fill())?)
+    }
+
+    /// Per-piece count of connected peers advertising it, saturating at 255.
+    ///
+    /// Empty when the torrent is not live: a paused torrent has no peers, and
+    /// reporting zeros would read as "nobody has any of this" rather than
+    /// "nothing is connected".
+    pub fn api_piece_availability(&self, idx: TorrentIdOrHash) -> Result<Vec<u8>> {
+        let mgr = self.mgr_handle(idx)?;
+        Ok(match mgr.live() {
+            Some(live) => live.piece_availability(),
+            None => Vec::new(),
+        })
+    }
+
     pub async fn api_stream(&self, idx: TorrentIdOrHash, file_id: usize) -> Result<FileStream> {
         let mgr = self.mgr_handle(idx)?;
         Ok(mgr.stream(file_id).await?)
@@ -652,6 +747,11 @@ pub struct TorrentDetailsResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
 
+    /// Unix timestamp (seconds) at which the torrent was added to this session.
+    /// Absent only for a torrent restored from a store that never recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_at: Option<u64>,
+
     #[serde(skip_serializing_if = "Option::is_none", skip_deserializing)]
     pub stats: Option<TorrentStats>,
 }
@@ -711,6 +811,7 @@ fn make_torrent_details(
         output_folder,
         total_pieces,
         tags: Vec::new(),
+        added_at: None,
         stats: None,
     })
 }

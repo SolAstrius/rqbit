@@ -39,11 +39,33 @@ pub struct SerializedTorrent {
     // never expire anything, which is the exact failure this is meant to prevent.
     #[serde(default)]
     expires_at: Option<u64>,
+    // Unix timestamp (seconds) at which the torrent was added.
+    //
+    // Absent on records written before this field existed. The JSON store
+    // backfills those from the .torrent file's mtime, which is written once when
+    // the torrent is added and so is a real date rather than a guess; stores that
+    // cannot do that leave it None and the API reports it as unknown.
+    #[serde(default)]
+    added_at: Option<u64>,
+    #[serde(default)]
+    ratelimits: Option<crate::limits::LimitsConfig>,
+    #[serde(default)]
+    file_priorities: Option<Vec<usize>>,
 }
 
 impl SerializedTorrent {
     pub fn info_hash(&self) -> &Id20 {
         &self.info_hash
+    }
+
+    /// True for records written before `added_at` existed. The store may then
+    /// supply a date from whatever evidence it has.
+    pub fn added_at_missing(&self) -> bool {
+        self.added_at.is_none()
+    }
+
+    pub fn set_added_at(&mut self, added_at: u64) {
+        self.added_at = Some(added_at);
     }
     pub fn into_add_torrent(self) -> anyhow::Result<(AddTorrent<'static>, AddTorrentOptions)> {
         let add_torrent = if !self.torrent_bytes.is_empty() {
@@ -75,6 +97,9 @@ impl SerializedTorrent {
             },
             finished_at: self.finished_at,
             expires_at: self.expires_at,
+            added_at: self.added_at,
+            file_priorities: self.file_priorities,
+            ratelimits: self.ratelimits.unwrap_or_default(),
             ..Default::default()
         };
 

@@ -88,7 +88,6 @@ use crate::{
     Error,
     chunk_tracker::{ChunkMarkingResult, ChunkTracker, HaveNeededSelected},
     file_ops::FileOps,
-    limits::Limits,
     peer_connection::{
         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
     },
@@ -97,7 +96,7 @@ use crate::{
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
     torrent_state::{peer::Peer, utils::atomic_inc},
-    type_aliases::{BF, FilePriorities, FileStorage, PeerHandle},
+    type_aliases::{BF, FileInfos, FilePriorities, FileStorage, PeerHandle},
 };
 
 use self::{
@@ -129,7 +128,7 @@ pub(crate) struct TorrentStateLocked {
     pub(crate) pieces: Option<PieceTracker>,
 
     // The sorted file list in which order to download them.
-    file_priorities: FilePriorities,
+    pub(crate) file_priorities: FilePriorities,
 
     // If this is None, then it was already used
     fatal_errors_tx: Option<tokio::sync::oneshot::Sender<anyhow::Error>>,
@@ -179,6 +178,9 @@ pub enum AddIncomingPeerResult {
     ConcurrencyLimitReached,
 }
 
+/// Peer limit used while a torrent still wants data, when none is configured.
+pub(crate) const DEFAULT_PEER_LIMIT: usize = 128;
+
 pub struct TorrentStateLive {
     peers: PeerStates,
     pub(crate) shared: Arc<ManagedTorrentShared>,
@@ -194,6 +196,16 @@ pub struct TorrentStateLive {
 
     // Limits how many active (occupying network resources) peers there are at a moment in time.
     peer_semaphore: Arc<Semaphore>,
+
+    // Surplus permits held back once the torrent is finished, so the effective peer limit
+    // drops from `peer_limit` to `seeding_peer_limit` without resizing the semaphore.
+    //
+    // Holding permits rather than shrinking the semaphore is what makes this correct under
+    // load: tokio can only forget permits that are currently AVAILABLE, so a shrink attempted
+    // while every permit is out would silently do nothing and the limit would stay high.
+    // Acquiring the surplus instead waits for peers to disconnect and then keeps their slots,
+    // which converges on the seeding limit from any starting state.
+    seeding_throttle: Arc<tokio::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>,
 
     // The queue for peer manager to connect to them.
     // The optional Duration is a per-dial connect-timeout override (used to give
@@ -220,10 +232,68 @@ pub struct TorrentStateLive {
         tokio::sync::mpsc::UnboundedSender<WriterRequest>,
         ChunkInfo,
     )>,
-    ratelimits: Limits,
 }
 
 impl TorrentStateLive {
+    /// Files sorted by name. Many torrents list files in an arbitrary order, and
+    /// downloading them in that order interleaves everything; by name at least
+    /// episodes and volumes complete in sequence.
+    pub(crate) fn default_file_priorities(file_infos: &FileInfos) -> FilePriorities {
+        let mut pri = (0..file_infos.len()).collect::<Vec<usize>>();
+        pri.sort_unstable_by_key(|id| file_infos.get(*id).map(|fi| fi.relative_filename.as_path()));
+        pri
+    }
+
+    /// Replace the file download order, or restore the default with `None`.
+    ///
+    /// The picker reads this on every piece request (`iter_queued_pieces`), so a
+    /// change takes effect on the next request rather than needing a restart.
+    /// Pieces already in flight are left alone; they finish where they are.
+    /// How many connected peers advertise each piece.
+    ///
+    /// This is the axis a piece map needs to be diagnostic rather than decorative:
+    /// "missing" and "missing and nobody in this swarm has it" look identical
+    /// without it, and only the second explains a torrent that will never finish.
+    ///
+    /// Computed on demand by walking live peers' bitfields — nothing is
+    /// maintained incrementally, because the counts are only ever looked at when
+    /// somebody opens the view. Cost is O(peers x pieces/8); at a few hundred
+    /// peers and a few hundred thousand pieces that is a handful of milliseconds,
+    /// and it holds no lock on the torrent itself.
+    ///
+    /// Counts saturate at 255: past that "plentiful" is the only useful reading,
+    /// and one byte per piece keeps the plane the same size as the fill plane.
+    pub(crate) fn piece_availability(&self) -> Vec<u8> {
+        let total = self.lengths.total_pieces() as usize;
+        let mut out = vec![0u8; total];
+        for entry in self.peers.states.iter() {
+            let Some(live) = entry.value().get_live() else {
+                continue;
+            };
+            // A peer that has everything is the common case (a seed), and walking
+            // its bitfield bit by bit is pure waste.
+            if live.has_full_torrent(total) {
+                for v in out.iter_mut() {
+                    *v = v.saturating_add(1);
+                }
+                continue;
+            }
+            for idx in live.bitfield.iter_ones() {
+                if idx >= total {
+                    break;
+                }
+                out[idx] = out[idx].saturating_add(1);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn set_file_priorities(&self, order: Option<FilePriorities>) {
+        let mut g = self.lock_write("set_file_priorities");
+        g.file_priorities =
+            order.unwrap_or_else(|| Self::default_file_priorities(&self.metadata.file_infos));
+    }
+
     pub(crate) fn new(
         paused: TorrentStatePaused,
         fatal_errors_tx: tokio::sync::oneshot::Sender<anyhow::Error>,
@@ -242,19 +312,7 @@ impl TorrentStateLive {
         let have_bytes = paused.chunk_tracker.get_hns().have_bytes;
         let lengths = *paused.chunk_tracker.get_lengths();
 
-        // TODO: make it configurable
-        let file_priorities = {
-            let mut pri = (0..paused.metadata.file_infos.len()).collect::<Vec<usize>>();
-            // sort by filename, cause many torrents have random sort order.
-            pri.sort_unstable_by_key(|id| {
-                paused
-                    .metadata
-                    .file_infos
-                    .get(*id)
-                    .map(|fi| fi.relative_filename.as_path())
-            });
-            pri
-        };
+        let file_priorities = Self::default_file_priorities(&paused.metadata.file_infos);
 
         let (have_broadcast_tx, _) = tokio::sync::broadcast::channel(128);
 
@@ -262,8 +320,6 @@ impl TorrentStateLive {
             tokio::sync::mpsc::UnboundedSender<WriterRequest>,
             ChunkInfo,
         )>();
-        let ratelimits = Limits::new(paused.shared.options.ratelimits);
-
         let state = Arc::new(TorrentStateLive {
             shared: paused.shared.clone(),
             metadata: paused.metadata.clone(),
@@ -292,8 +348,13 @@ impl TorrentStateLive {
             },
             lengths,
             peer_semaphore: Arc::new(Semaphore::new(
-                paused.shared.options.peer_limit.unwrap_or(128),
+                paused
+                    .shared
+                    .options
+                    .peer_limit
+                    .unwrap_or(DEFAULT_PEER_LIMIT),
             )),
+            seeding_throttle: Default::default(),
             new_pieces_notify: Notify::new(),
             peer_queue_tx,
             holepunch_dials: Default::default(),
@@ -308,7 +369,6 @@ impl TorrentStateLive {
                 .map(|_| RwLock::new(()))
                 .collect(),
             ratelimit_upload_tx,
-            ratelimits,
         });
 
         state.spawn(
@@ -408,6 +468,15 @@ impl TorrentStateLive {
                 }
                 None => debug!("session is gone, not starting web seeds"),
             }
+        }
+
+        // A torrent restored from persistence is usually ALREADY finished, so it never sees
+        // the finish transition that would otherwise apply the seeding limit. In a
+        // mostly-complete session that is nearly every torrent, which is exactly the case the
+        // seeding limit exists for - skipping it here would leave the feature doing nothing
+        // for the session it was written for.
+        if state.is_finished() {
+            state.apply_seeding_peer_limit();
         }
 
         Ok(state)
@@ -516,7 +585,7 @@ impl TorrentStateLive {
                 _ = tx.closed() => {
                     continue;
                 }
-                res = self.ratelimits.prepare_for_upload(NonZeroU32::new(ci.size).unwrap()) => {
+                res = self.shared.ratelimits.prepare_for_upload(NonZeroU32::new(ci.size).unwrap()) => {
                     res?;
                 }
             };
@@ -1120,6 +1189,16 @@ impl TorrentStateLive {
         if !hns.finished() {
             self.reconnect_all_not_needed_peers();
         }
+
+        // The selection may now include files this torrent does not have, in which case it is
+        // a downloader again and must not stay held to the seeding limit.
+
+        if hns.finished() {
+            self.apply_seeding_peer_limit();
+        } else {
+            self.release_seeding_peer_limit();
+        }
+
         Ok(())
     }
 
@@ -1192,6 +1271,7 @@ impl TorrentStateLive {
                 info!(id=self.shared.id, info_hash=?self.shared.info_hash, "torrent finished downloading");
             }
             self.finished_notify.notify_waiters();
+            self.apply_seeding_peer_limit();
 
             if !self.has_active_streams_unfinished_files(locked) {
                 // prevent deadlocks.
@@ -1202,6 +1282,70 @@ impl TorrentStateLive {
             }
         }
         Ok(())
+    }
+
+    /// Bring the effective peer limit into line with whether the torrent still wants data.
+    ///
+    /// Called on the finish transition. Acquiring the surplus can block - those permits are
+    /// held by live peers until they disconnect - so this runs as its own task rather than on
+    /// the piece-completion path.
+    fn apply_seeding_peer_limit(&self) {
+        let download_limit = self.shared.options.peer_limit.unwrap_or(DEFAULT_PEER_LIMIT);
+        let seeding_limit = match self.shared.options.seeding_peer_limit {
+            Some(l) => l,
+            // Unset means "one limit for both states", which is what rqbit did before.
+            None => return,
+        };
+
+        let surplus = download_limit.saturating_sub(seeding_limit);
+
+        if surplus == 0 {
+            return;
+        }
+
+        let semaphore = self.peer_semaphore.clone();
+        let throttle = self.seeding_throttle.clone();
+        self.spawn(
+            debug_span!(parent: self.shared.span.clone(), "seeding_peer_limit"),
+            format!("[{}]seeding_peer_limit", self.shared.id),
+            async move {
+                let mut held = throttle.lock().await;
+
+                if held.is_some() {
+                    return Ok(());
+                }
+
+                // Semaphore counts permits in u32. A limit that large is nonsense, but
+                // saturating is still better than a truncating cast, which would wrap a huge
+                // surplus down to a tiny one and quietly RAISE the effective limit.
+                let surplus = u32::try_from(surplus).unwrap_or(u32::MAX);
+                let permit = semaphore.acquire_many_owned(surplus).await?;
+
+                debug!(
+                    download_limit,
+                    seeding_limit, surplus, "holding surplus peer permits while seeding"
+                );
+                *held = Some(permit);
+                Ok(())
+            },
+        );
+    }
+
+    /// Give the surplus back, so a torrent that wants data again may use the full download
+    /// limit. Reached when the selection grows to include files it does not have.
+    fn release_seeding_peer_limit(&self) {
+        let throttle = self.seeding_throttle.clone();
+        self.spawn(
+            debug_span!(parent: self.shared.span.clone(), "seeding_peer_limit_release"),
+            format!("[{}]seeding_peer_limit_release", self.shared.id),
+            async move {
+                if throttle.lock().await.take().is_some() {
+                    debug!("torrent wants data again; released surplus peer permits");
+                }
+
+                Ok(())
+            },
+        );
     }
 
     fn disconnect_all_peers_that_have_full_torrent(&self) {
@@ -2091,6 +2235,7 @@ impl PeerHandler {
                 };
 
                 self.state
+                    .shared
                     .ratelimits
                     .prepare_for_download(NonZeroU32::new(request.length).unwrap())
                     .await?;

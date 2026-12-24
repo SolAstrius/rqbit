@@ -218,3 +218,47 @@ async fn test_reload_does_not_rewrite_unchanged_state() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(before, mtimes());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_file_priorities_survive_pause() {
+    let files = create_default_random_dir_with_torrents(2, 1000, None);
+    let session = offline_session(files.path(), None).await;
+    let torrent = create_torrent(
+        files.path(),
+        CreateTorrentOptions::default(),
+        &BlockingSpawner::new(1),
+    )
+    .await
+    .unwrap();
+    let handle = session
+        .add_torrent(
+            AddTorrent::from_bytes(torrent.as_bytes().unwrap()),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                output_folder: Some(files.path().to_str().unwrap().to_owned()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_handle()
+        .unwrap();
+    handle.wait_until_initialized().await.unwrap();
+
+    let live_order = || {
+        handle
+            .live()
+            .unwrap()
+            .lock_read("test")
+            .file_priorities
+            .clone()
+    };
+    let mut order = live_order();
+    order.reverse();
+    handle.set_file_priorities(Some(order.clone()));
+    assert_eq!(live_order(), order);
+
+    session.pause(&handle).await.unwrap();
+    session.unpause(&handle).await.unwrap();
+    assert_eq!(live_order(), order);
+}

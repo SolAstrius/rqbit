@@ -308,9 +308,8 @@ impl ChunkTracker {
     /// and has never been hash-checked. This is what a peek leaves behind, and
     /// what a renderer needs to distinguish "have" from "touched".
     pub fn partial_pieces(&self) -> BF {
-        let mut bf = BF::from_boxed_slice(
-            vec![0u8; self.lengths.piece_bitfield_bytes()].into_boxed_slice(),
-        );
+        let mut bf =
+            BF::from_boxed_slice(vec![0u8; self.lengths.piece_bitfield_bytes()].into_boxed_slice());
         let have = self.have.as_slice();
         for idx in 0..self.lengths.total_pieces() {
             let Some(p) = self.lengths.validate_piece_index(idx) else {
@@ -326,6 +325,49 @@ impl ChunkTracker {
             }
         }
         bf
+    }
+
+    /// How full each piece is, as a byte in 0..=255.
+    ///
+    /// `partial_pieces()` answers "are some chunks here" with one bit, which is
+    /// enough to colour a piece but not to show progress within it — a piece one
+    /// chunk in and a piece one chunk short look identical. This returns the
+    /// fraction of each piece's chunks that have arrived, which is what makes a
+    /// piece grid readable while a torrent is actually moving.
+    ///
+    /// 255 for a verified piece, 0 for an untouched one, and the scaled ratio in
+    /// between. A fraction rather than a count so the plane stays one byte per
+    /// piece regardless of piece size; the exact chunk count is not something any
+    /// renderer needs.
+    pub fn piece_fill(&self) -> Vec<u8> {
+        let total = self.lengths.total_pieces();
+        let mut out = vec![0u8; total as usize];
+        let have = self.have.as_slice();
+        for idx in 0..total {
+            let Some(p) = self.lengths.validate_piece_index(idx) else {
+                continue;
+            };
+            if have.get(idx as usize).map(|b| *b).unwrap_or(false) {
+                out[idx as usize] = 255;
+                continue;
+            }
+            let range = self.lengths.chunk_range(p);
+            let Some(r) = self.chunk_status.get(range) else {
+                continue;
+            };
+            let len = r.len();
+            if len == 0 {
+                continue;
+            }
+            let present = r.count_ones();
+            if present == 0 {
+                continue;
+            }
+            // Never round a piece with any chunks down to 0: "started" must stay
+            // visually distinct from "untouched", which is the whole point.
+            out[idx as usize] = ((present * 255) / len).max(1) as u8;
+        }
+        out
     }
 
     pub fn mark_piece_downloaded(&mut self, idx: ValidPieceIndex) {
@@ -731,5 +773,67 @@ mod tests {
         assert!(ct.queue_pieces[0]);
         assert!(ct.queue_pieces[1]);
         assert!(ct.queue_pieces[2]);
+    }
+
+    #[test]
+    fn test_piece_fill_reports_progress_within_a_piece() {
+        // 4 chunks per piece, 3 pieces: enough to see quarters rather than just
+        // "some" vs "none".
+        let piece_length = CHUNK_SIZE * 4;
+        let l = Lengths::new(piece_length as u64 * 3, piece_length).unwrap();
+        assert_eq!(l.total_pieces(), 3);
+        assert_eq!(l.default_chunks_per_piece(), 4);
+
+        let bf_len = l.piece_bitfield_bytes();
+        let have = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        let selected = {
+            let mut bf = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+            bf.get_mut(0..3).unwrap().fill(true);
+            bf
+        };
+        let mut ct = ChunkTracker::new(have.into_dyn(), selected, l, &Default::default()).unwrap();
+
+        // Nothing received: every piece reads as untouched.
+        assert_eq!(ct.piece_fill(), vec![0, 0, 0]);
+
+        // Two of piece 1's four chunks arrive. `partial_pieces` can only say
+        // "yes"; the fill plane says how far in.
+        let p1 = l.validate_piece_index(1).unwrap();
+        let range = l.chunk_range(p1);
+        ct.chunk_status.get_mut(range).unwrap().set(0, true);
+        let range = l.chunk_range(p1);
+        ct.chunk_status.get_mut(range).unwrap().set(1, true);
+
+        let fill = ct.piece_fill();
+        assert_eq!(fill[0], 0, "untouched piece stays 0");
+        assert_eq!(fill[1], 127, "2 of 4 chunks -> half of 255");
+        assert_eq!(fill[2], 0);
+        assert!(
+            ct.partial_pieces()[1],
+            "and it is still reported as partial"
+        );
+
+        // A verified piece pins to full regardless of chunk bookkeeping.
+        ct.mark_piece_downloaded(l.validate_piece_index(0).unwrap());
+        assert_eq!(ct.piece_fill()[0], 255);
+    }
+
+    #[test]
+    fn test_piece_fill_never_rounds_a_started_piece_to_zero() {
+        // 300 chunks in a piece: 1/300 of 255 truncates to 0, and a piece that has
+        // started must not render as untouched.
+        let piece_length = CHUNK_SIZE * 300;
+        let l = Lengths::new(piece_length as u64, piece_length).unwrap();
+        let bf_len = l.piece_bitfield_bytes();
+        let have = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        let mut selected = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        selected.set(0, true);
+        let mut ct = ChunkTracker::new(have.into_dyn(), selected, l, &Default::default()).unwrap();
+
+        let p0 = l.validate_piece_index(0).unwrap();
+        let range = l.chunk_range(p0);
+        ct.chunk_status.get_mut(range).unwrap().set(0, true);
+
+        assert_eq!(ct.piece_fill()[0], 1, "1/300 must floor to 1, not 0");
     }
 }

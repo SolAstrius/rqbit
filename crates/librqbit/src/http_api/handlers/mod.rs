@@ -52,9 +52,11 @@ async fn h_api_root(State(state): State<ApiState>, parts: Parts) -> impl IntoRes
             "GET /torrents/{id_or_infohash}": "Torrent details",
             "GET /torrents/{id_or_infohash}/metadata": "Download the corresponding torrent file",
             "GET /torrents/{id_or_infohash}/haves": "The bitfield of have pieces",
-            "GET /torrents/{id_or_infohash}/piece_map": "Per-piece have/selected/partial state, as SVG or three concatenated bitfields",
+            "GET /torrents/{id_or_infohash}/piece_map": "Piece map. Accept: application/octet-stream returns the have/selected/partial bitfields back to back (see x-bitfield-planes); ?fill=true and ?availability=true append one byte per piece each (x-byte-planes) for how full each piece is and how many connected peers advertise it.",
             "GET /torrents/{id_or_infohash}/playlist": "Generate M3U8 playlist for this torrent",
             "GET /torrents/{id_or_infohash}/stats/v1": "Torrent stats",
+            "GET|POST /torrents/{id_or_infohash}/limits": "Per-torrent rate limits, on top of the session-wide ones. POST {\"upload_bps\": N|null, \"download_bps\": N|null}.",
+            "GET|POST /torrents/{id_or_infohash}/file_priorities": "The order files are downloaded in, as file indices. POST {\"order\": [..]|null}; null restores the default (by name).",
             "GET /torrents/{id_or_infohash}/peer_stats": "Per peer stats",
             "GET /torrents/{id_or_infohash}/peer_stats/prometheus": "Per peer stats in prometheus format",
             "GET /torrents/{id_or_infohash}/stream/{file_idx}": "Stream a file. Accepts Range header to seek.",
@@ -119,7 +121,12 @@ pub fn make_api_router(state: ApiState) -> Router {
             "/torrents/{id}/stream/{file_id}/{*filename}",
             get(streaming::h_torrent_stream_file),
         )
-        .route("/torrents/limits", get(configure::h_get_session_ratelimits));
+        .route("/torrents/limits", get(configure::h_get_session_ratelimits))
+        .route("/torrents/{id}/limits", get(torrents::h_torrent_limits_get))
+        .route(
+            "/torrents/{id}/file_priorities",
+            get(torrents::h_torrent_file_priorities_get),
+        );
 
     if !state.opts.read_only {
         api_router = api_router
@@ -166,6 +173,14 @@ pub fn make_api_router(state: ApiState) -> Router {
             .route(
                 "/torrents/{id}/update_expiry",
                 post(torrents::h_torrent_action_update_expiry),
+            )
+            .route(
+                "/torrents/{id}/limits",
+                post(torrents::h_torrent_limits_set),
+            )
+            .route(
+                "/torrents/{id}/file_priorities",
+                post(torrents::h_torrent_file_priorities_set),
             )
             .route("/torrents/{id}/add_peers", post(torrents::h_add_peers))
             .route("/torrents/create", post(torrents::h_create_torrent));

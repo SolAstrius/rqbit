@@ -164,17 +164,23 @@ impl<'a> FileOps<'a> {
                     while piece_remaining > 0 {
                         let mut to_read =
                             current_file.remaining().min(piece_remaining as u64) as usize;
+                        // Its own flag: `broken` may already be set by a read
+                        // error earlier in this piece, and breaking on that
+                        // would leave the rest of the piece unconsumed, shifting
+                        // every later read and failing every later piece.
+                        let mut out_of_files = false;
                         while to_read == 0 {
                             current_file = match file_iterator.next() {
                                 Some(f) => f,
                                 None => {
-                                    broken = true; // broken torrent metadata
+                                    out_of_files = true; // broken torrent metadata
                                     break;
                                 }
                             };
                             to_read = current_file.remaining().min(piece_remaining as u64) as usize;
                         }
-                        if broken {
+                        if out_of_files {
+                            broken = true;
                             break;
                         }
 
@@ -413,6 +419,141 @@ impl<'a> FileOps<'a> {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::cast_possible_truncation)]
+mod initial_check_tests {
+    use std::sync::atomic::AtomicU64;
+
+    use anyhow::bail;
+    use bytes::Bytes;
+    use sha1w::{ISha1, Sha1};
+
+    use crate::{
+        storage::{FileStat, TorrentStorage},
+        torrent_state::{ManagedTorrentShared, TorrentMetadata},
+    };
+
+    use super::FileOps;
+
+    /// Files served from memory; reading past a file's end fails, the way a
+    /// short or missing file on disk does.
+    struct MemStorage(Vec<Vec<u8>>);
+
+    impl TorrentStorage for MemStorage {
+        fn init(&mut self, _: &ManagedTorrentShared, _: &TorrentMetadata) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn pread_exact(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+            let f = &self.0[file_id];
+            let (s, e) = (offset as usize, offset as usize + buf.len());
+            if e > f.len() {
+                bail!("failed to fill whole buffer");
+            }
+            buf.copy_from_slice(&f[s..e]);
+            Ok(())
+        }
+        fn pwrite_all(&self, _: usize, _: u64, _: &[u8]) -> anyhow::Result<()> {
+            unimplemented!()
+        }
+        fn remove_file(&self, _: usize, _: &std::path::Path) -> anyhow::Result<()> {
+            unimplemented!()
+        }
+        fn remove_directory_if_empty(&self, _: &std::path::Path) -> anyhow::Result<()> {
+            unimplemented!()
+        }
+        fn ensure_file_length(&self, _: usize, _: u64) -> anyhow::Result<()> {
+            unimplemented!()
+        }
+        fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
+            unimplemented!()
+        }
+        fn stat(&self, file_id: usize) -> anyhow::Result<FileStat> {
+            Ok(FileStat {
+                len: self.0[file_id].len() as u64,
+                modified: None,
+            })
+        }
+    }
+
+    fn bstr(out: &mut Vec<u8>, s: &[u8]) {
+        out.extend_from_slice(format!("{}:", s.len()).as_bytes());
+        out.extend_from_slice(s);
+    }
+
+    /// (torrent bytes, file contents) for a multi-file torrent.
+    fn make_torrent(sizes: &[usize], piece_len: usize) -> (Bytes, Vec<Vec<u8>>) {
+        let files: Vec<Vec<u8>> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| (0..n).map(|j| (j * 31 + i * 7 + j / 251) as u8).collect())
+            .collect();
+        let stream: Vec<u8> = files.concat();
+        let mut pieces = Vec::new();
+        for chunk in stream.chunks(piece_len) {
+            let mut h = Sha1::new();
+            h.update(chunk);
+            pieces.extend_from_slice(&h.finish());
+        }
+        let mut info = b"d5:filesl".to_vec();
+        for (i, &n) in sizes.iter().enumerate() {
+            info.extend_from_slice(format!("d6:lengthi{n}e4:pathl").as_bytes());
+            bstr(&mut info, format!("f{i}.bin").as_bytes());
+            info.extend_from_slice(b"ee");
+        }
+        info.extend_from_slice(b"e4:name");
+        bstr(&mut info, b"t");
+        info.extend_from_slice(format!("12:piece lengthi{piece_len}e6:pieces").as_bytes());
+        bstr(&mut info, &pieces);
+        info.push(b'e');
+        let mut t = b"d4:info".to_vec();
+        t.extend_from_slice(&info);
+        t.push(b'e');
+        (Bytes::from(t), files)
+    }
+
+    fn have_count(torrent: Bytes, storage: &MemStorage) -> (usize, usize) {
+        let parsed = librqbit_core::torrent_metainfo::torrent_from_bytes(&torrent).unwrap();
+        let owned: crate::TorrentMetaV1Owned =
+            crate::CloneToOwned::clone_to_owned(&parsed, Some(&torrent));
+        let info_bytes = owned.info.raw_bytes.0.clone();
+        let validated = owned.info.data.validate().unwrap();
+        let meta = TorrentMetadata::new(validated, torrent.clone(), info_bytes).unwrap();
+        let ops = FileOps::new(&meta.info, storage, &meta.file_infos);
+        let have = ops.initial_check(&AtomicU64::new(0)).unwrap();
+        let total = meta.info.lengths().total_pieces() as usize;
+        (have.count_ones(), total)
+    }
+
+    const SIZES: [usize; 5] = [1_000_000, 3_000_000, 1_500_000, 2_000_000, 2_500_000];
+    const PL: usize = 262_144;
+
+    #[test]
+    fn all_present_all_valid() {
+        let (t, files) = make_torrent(&SIZES, PL);
+        let (have, total) = have_count(t, &MemStorage(files));
+        assert_eq!(have, total);
+    }
+
+    #[test]
+    fn missing_middle_file_only_costs_its_own_pieces() {
+        let (t, mut files) = make_torrent(&SIZES, PL);
+        files[2].clear(); // empty on disk, like a file created at add time
+        let (have, total) = have_count(t, &MemStorage(files));
+        // f2 spans bytes 4_000_000..5_500_000 -> pieces 15..=20 are lost.
+        assert_eq!(have, total - 6, "have {have} of {total}");
+    }
+
+    #[test]
+    fn short_first_file_only_costs_its_own_pieces() {
+        let (t, mut files) = make_torrent(&SIZES, PL);
+        files[0].truncate(500_000);
+        let (have, total) = have_count(t, &MemStorage(files));
+        // f0 covers bytes 0..1_000_000; reading fails from 262_144 (piece 1)
+        // on, so pieces 1..=3 are lost.
+        assert_eq!(have, total - 3, "have {have} of {total}");
     }
 }
 

@@ -155,6 +155,9 @@ impl JsonSessionPersistenceStore {
             tags: torrent.tags(),
             finished_at: torrent.finished_at(),
             expires_at: torrent.expires_at(),
+            added_at: Some(torrent.shared().added_at),
+            ratelimits: Some(torrent.shared().ratelimits.get_config()),
+            file_priorities: torrent.file_priorities(),
         };
 
         let torrent_bytes = torrent
@@ -327,6 +330,28 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
                 return Ok(st);
             }
         };
+
+        // Records written before `added_at` existed carry no date, and it cannot be
+        // recovered exactly. The .bitv file is the best evidence available: it is
+        // created by the initial check, which happens immediately after a torrent
+        // is added.
+        //
+        // It is only an approximation. The bitfield is rewritten as pieces
+        // complete, so for a torrent that finished long after it was added this
+        // reads closer to the completion date. It is still a real, per-torrent
+        // date rather than a fabricated one.
+        //
+        // NOT the .torrent file, which was the obvious choice and is wrong: it is
+        // rewritten by any full `store`, so on a session that has been through one
+        // every file carries the same recent mtime and every torrent would get the
+        // same fake "added" date.
+        if st.added_at_missing()
+            && let Ok(meta) = tokio::fs::metadata(self.bitv_filename(&st.info_hash)).await
+            && let Ok(modified) = meta.modified()
+            && let Ok(since_epoch) = modified.duration_since(std::time::UNIX_EPOCH)
+        {
+            st.set_added_at(since_epoch.as_secs());
+        }
         if let Err(e) = torrent_bytes_file.read_to_end(&mut buf).await {
             warn!(error=?e, filename=?torrent_bytes_filename, "error reading torrent bytes file");
         } else {

@@ -157,9 +157,16 @@ struct Opts {
     #[arg(long = "peer-read-write-timeout" , value_parser = parse_duration::parse, default_value="10s", env="RQBIT_PEER_READ_WRITE_TIMEOUT")]
     peer_read_write_timeout: Duration,
 
-    /// The maximum number of connected peers per torrent.
+    /// The maximum number of connected peers per torrent while downloading.
     #[arg(long = "peer-limit", env = "RQBIT_PEER_LIMIT")]
     peer_limit: Option<usize>,
+
+    /// The maximum number of connected peers per torrent once it is finished. A seeder needs
+    /// far fewer peers than a downloader, and the difference compounds: a session of ~550
+    /// finished torrents each entitled to the download limit of 128 is a ceiling of 70,000
+    /// sockets. Defaults to --peer-limit, i.e. one limit for both states.
+    #[arg(long = "seeding-peer-limit", env = "RQBIT_SEEDING_PEER_LIMIT")]
+    seeding_peer_limit: Option<usize>,
 
     /// The maximum number of retained peer-state entries per torrent (live + idle). Bounds
     /// memory growth from peer discovery; idle peers are reaped down to this. Defaults to 2000.
@@ -283,6 +290,17 @@ struct Opts {
     /// You may also want to disable incoming connections via --disable-tcp-listen.
     #[arg(long, env = "RQBIT_SOCKS_PROXY_URL")]
     socks_url: Option<String>,
+
+    /// Per-host proxy override for HTTP(S) trackers and torrent URL fetches,
+    /// as HOSTPATTERN=TARGET. HOSTPATTERN is `*`, `*.example.org` (domain and
+    /// subdomains) or an exact host; TARGET is a socks5://, socks5h://, http://
+    /// or https:// proxy URL, or `direct`. Repeatable, first match wins; hosts
+    /// matching no rule use --socks-url. Peers, DHT and UDP trackers are not
+    /// affected.
+    ///
+    /// Example: --proxy-rule '*.t-ru.org=socks5h://10.0.0.11:1080'
+    #[arg(long = "proxy-rule", env = "RQBIT_PROXY_RULES", value_delimiter = ',')]
+    proxy_rules: Vec<librqbit::HttpProxyRule>,
 
     /// How many torrents can be initializing (rehashing) at the same time
     #[arg(long, default_value = "5", env = "RQBIT_CONCURRENT_INIT_LIMIT")]
@@ -696,6 +714,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
         listen,
         connect: Some(ConnectionOptions {
             proxy_url: opts.socks_url.take(),
+            http_proxy_rules: std::mem::take(&mut opts.proxy_rules),
             enable_tcp: !opts.disable_tcp_connect,
             encryption: opts.encryption.into(),
             experimental_utp_over_socks: opts.experimental_utp_over_socks,
@@ -743,6 +762,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
         disable_trackers: opts.disable_trackers,
         trackers,
         peer_limit: opts.peer_limit,
+        seeding_peer_limit: opts.seeding_peer_limit,
         max_peer_states: opts.max_peer_states,
         runtime_worker_threads: Some(opts.max_blocking_threads as usize),
         ipv4_only: opts.ipv4_only,

@@ -185,6 +185,7 @@ pub struct Session {
     _disable_upload: bool,
     pub ipv4_only: bool,
     pub peer_limit: Option<usize>,
+    pub seeding_peer_limit: Option<usize>,
     pub max_peer_states: Option<usize>,
     client_name_and_version: String,
 }
@@ -326,8 +327,12 @@ pub struct AddTorrentOptions {
     /// Initial peers to start of with.
     pub initial_peers: Option<Vec<SocketAddr>>,
 
-    /// Max concurrent connected peers.
+    /// Max concurrent connected peers while still downloading.
     pub peer_limit: Option<usize>,
+
+    /// Max concurrent connected peers once the torrent is finished. Defaults to `peer_limit`
+    /// when unset, i.e. the previous behaviour of one limit for both states.
+    pub seeding_peer_limit: Option<usize>,
 
     /// Max retained peer-state entries per torrent (live + idle). Bounds memory growth from
     /// peer discovery; idle (dead/not-needed) entries are reaped down to this. Defaults to 2000.
@@ -362,6 +367,19 @@ pub struct AddTorrentOptions {
     /// a torrent reloaded from persistence expires at the instant it was always going to.
     #[serde(default)]
     pub expires_at: Option<u64>,
+
+    /// Unix timestamp (seconds) at which this torrent was added.
+    ///
+    /// Used to restore the session: a reloaded torrent keeps the date it was
+    /// originally added rather than the date the process last started. Left unset
+    /// for a genuinely new torrent, which then gets "now".
+    #[serde(default)]
+    pub added_at: Option<u64>,
+
+    /// Explicit file download order, as file indices. `None` is the default
+    /// (by name). Used to restore the session.
+    #[serde(default)]
+    pub file_priorities: Option<Vec<usize>>,
 }
 
 pub struct ListOnlyResponse {
@@ -525,8 +543,11 @@ pub struct SessionOptions {
     // The list of tracker URLs to always use for each torrent.
     pub trackers: HashSet<url::Url>,
 
-    /// Default peer limit per torrent.
+    /// Default peer limit per torrent while downloading.
     pub peer_limit: Option<usize>,
+
+    /// Default peer limit per torrent once finished. Falls back to `peer_limit`.
+    pub seeding_peer_limit: Option<usize>,
 
     /// Default max retained peer-state entries per torrent.
     pub max_peer_states: Option<usize>,
@@ -773,8 +794,35 @@ impl Session {
                 .client_name_and_version
                 .unwrap_or_else(|| crate::client_name_and_version().to_owned());
 
+            let http_proxy_rules: Vec<crate::HttpProxyRule> = opts
+                .connect
+                .as_ref()
+                .map(|c| c.http_proxy_rules.clone())
+                .unwrap_or_default();
             let reqwest_client = {
-                let builder = if let Some(proxy_url) = proxy_url {
+                let builder = if !http_proxy_rules.is_empty() {
+                    let default_proxy = proxy_url
+                        .as_deref()
+                        .map(url::Url::parse)
+                        .transpose()
+                        .context("error parsing proxy url for HTTP")?;
+                    for rule in &http_proxy_rules {
+                        info!(%rule, "HTTP proxy rule");
+                    }
+                    let proxy = reqwest::Proxy::custom(move |url| {
+                        crate::http_proxy::route(&http_proxy_rules, default_proxy.as_ref(), url)
+                    });
+                    #[allow(unused_mut)]
+                    let mut b = reqwest::Client::builder().proxy(proxy);
+                    // Only matters for requests a rule sends direct.
+                    #[cfg(not(windows))]
+                    if proxy_url.is_none()
+                        && let Some(bd) = opts.bind_device_name.as_ref()
+                    {
+                        b = b.interface(bd);
+                    }
+                    b
+                } else if let Some(proxy_url) = proxy_url {
                     let proxy = reqwest::Proxy::all(proxy_url)
                         .context("error creating socks5 proxy for HTTP")?;
                     reqwest::Client::builder().proxy(proxy)
@@ -969,6 +1017,7 @@ impl Session {
                 trackers: opts.trackers,
                 disable_trackers: opts.disable_trackers,
                 peer_limit: opts.peer_limit,
+                seeding_peer_limit: opts.seeding_peer_limit,
                 max_peer_states: opts.max_peer_states,
                 client_name_and_version,
 
@@ -1705,9 +1754,9 @@ impl Session {
                     peer_read_write_timeout: peer_opts.read_write_timeout,
                     allow_overwrite: opts.overwrite,
                     output_folder,
-                    ratelimits: opts.ratelimits,
                     initial_peers: opts.initial_peers.clone().unwrap_or_default(),
                     peer_limit: opts.peer_limit.or(self.peer_limit),
+                    seeding_peer_limit: opts.seeding_peer_limit.or(self.seeding_peer_limit),
                     max_peer_states: opts.max_peer_states.or(self.max_peer_states),
                     #[cfg(feature = "disable-upload")]
                     _disable_upload: self._disable_upload,
@@ -1716,6 +1765,10 @@ impl Session {
                 session: Arc::downgrade(self),
                 magnet_name: name,
                 client_name_and_version: self.client_name_and_version.clone(),
+                added_at: opts
+                    .added_at
+                    .unwrap_or_else(crate::torrent_state::now_unix_secs),
+                ratelimits: Arc::new(crate::limits::Limits::new(opts.ratelimits)),
                 peek: Default::default(),
             });
 
@@ -1735,6 +1788,7 @@ impl Session {
                     finished_at: opts.finished_at,
                     tags: opts.tags.clone().unwrap_or_default().into_iter().collect(),
                     expires_at: opts.expires_at,
+                    file_priorities: opts.file_priorities.clone(),
                 }),
                 state_change_notify: Notify::new(),
                 shared: minfo,
@@ -1970,6 +2024,34 @@ impl Session {
     ) -> anyhow::Result<()> {
         handle.update_only_files(only_files)?;
         self.try_update_persistence_metadata(handle).await;
+        Ok(())
+    }
+
+    /// Set this torrent's rate limits and persist them.
+    pub async fn update_ratelimits(
+        self: &Arc<Self>,
+        handle: &ManagedTorrentHandle,
+        limits: crate::limits::LimitsConfig,
+    ) -> anyhow::Result<()> {
+        let shared = handle.shared();
+        if shared.ratelimits.get_config() == limits {
+            return Ok(());
+        }
+        shared.ratelimits.set_upload_bps(limits.upload_bps);
+        shared.ratelimits.set_download_bps(limits.download_bps);
+        self.try_update_persistence_metadata(handle).await;
+        Ok(())
+    }
+
+    /// Set the file download order and persist it.
+    pub async fn update_file_priorities(
+        self: &Arc<Self>,
+        handle: &ManagedTorrentHandle,
+        order: Option<Vec<usize>>,
+    ) -> anyhow::Result<()> {
+        if handle.set_file_priorities(order) {
+            self.try_update_persistence_metadata(handle).await;
+        }
         Ok(())
     }
 

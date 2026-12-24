@@ -88,9 +88,26 @@ pub async fn h_torrent_details(
 /// padded to a byte boundary: `have`, `selected`, `partial`. Lengths are in the
 /// headers so a client never has to guess. SVG (the default, for a browser or a
 /// README) paints all three at once.
+/// Optional extra planes on the piece map.
+///
+/// Both are opt-in rather than always present: `availability` walks every
+/// connected peer's bitfield, which is cheap but not free, and neither is needed
+/// by a caller that only wants the three-state colour map.
+#[derive(serde::Deserialize, Default)]
+pub struct PieceMapOpts {
+    /// Per-piece fill fraction, 0..=255. One byte per piece.
+    #[serde(default)]
+    fill: bool,
+    /// Per-piece count of connected peers advertising it, saturating at 255.
+    /// One byte per piece; empty for a torrent that is not live.
+    #[serde(default)]
+    availability: bool,
+}
+
 pub async fn h_torrent_piece_map(
     State(state): State<ApiState>,
     Path(idx): Path<TorrentIdOrHash>,
+    axum::extract::Query(opts): axum::extract::Query<PieceMapOpts>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
     let (have, selected, partial, len) = state.api.api_piece_map(idx)?;
@@ -106,29 +123,52 @@ pub async fn h_torrent_piece_map(
         out.extend_from_slice(have.as_raw_slice());
         out.extend_from_slice(selected.as_raw_slice());
         out.extend_from_slice(partial.as_raw_slice());
-        return Ok((
-            [
-                (
-                    CONTENT_TYPE,
-                    HeaderValue::from_static("application/octet-stream"),
-                ),
-                (
-                    HeaderName::from_static("x-bitfield-len"),
-                    HeaderValue::from_str(&len.to_string()).unwrap(),
-                ),
-                (
-                    HeaderName::from_static("x-bitfield-planes"),
-                    HeaderValue::from_static("have,selected,partial"),
-                ),
-            ],
-            out,
-        )
-            .into_response());
+
+        // Byte planes follow the bitfield planes, one byte per piece each, in the
+        // order named by x-byte-planes. A plane the caller did not ask for is
+        // absent from both the body and the header rather than sent as zeros,
+        // which would be indistinguishable from a real answer.
+        let mut byte_planes: Vec<&'static str> = Vec::new();
+        if opts.fill {
+            out.extend_from_slice(&state.api.api_piece_fill(idx)?);
+            byte_planes.push("fill");
+        }
+        if opts.availability {
+            let avail = state.api.api_piece_availability(idx)?;
+            // Empty means "not live", not "nobody has anything". Advertise the
+            // plane only when there is one.
+            if !avail.is_empty() {
+                out.extend_from_slice(&avail);
+                byte_planes.push("availability");
+            }
+        }
+
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        resp_headers.insert(
+            HeaderName::from_static("x-bitfield-len"),
+            HeaderValue::from_str(&len.to_string()).unwrap(),
+        );
+        resp_headers.insert(
+            HeaderName::from_static("x-bitfield-planes"),
+            HeaderValue::from_static("have,selected,partial"),
+        );
+        if !byte_planes.is_empty()
+            && let Ok(v) = HeaderValue::from_str(&byte_planes.join(","))
+        {
+            resp_headers.insert(HeaderName::from_static("x-byte-planes"), v);
+        }
+        return Ok((resp_headers, out).into_response());
     }
 
     // Colours match the webui legend. Meaning, in priority order:
     //   have      verified on disk
-    //   partial   some chunks on disk, never hash-checked (a sparse read)
+    //   partial   some chunks on disk, piece not yet complete and verified.
+    //             That covers a piece being downloaded normally as well as one
+    //             a sparse read (peek) wrote into -- see ChunkTracker::partial_pieces.
     //   selected  wanted, still missing
     //   other     not selected and not touched
     const HAVE: &str = "#22c55e";
@@ -383,6 +423,54 @@ pub async fn h_torrent_action_update_tags(
     state
         .api
         .api_torrent_action_update_tags(idx, req.tags.into_iter().collect())
+        .await
+        .map(axum::Json)
+}
+
+#[derive(serde::Deserialize)]
+pub struct FilePrioritiesRequest {
+    /// Every file index exactly once, in download order. `null` restores the
+    /// engine's default (by name).
+    order: Option<Vec<usize>>,
+}
+
+pub async fn h_torrent_limits_get(
+    State(state): State<ApiState>,
+    Path(idx): Path<TorrentIdOrHash>,
+) -> Result<impl IntoResponse> {
+    state.api.api_torrent_limits_get(idx).map(axum::Json)
+}
+
+pub async fn h_torrent_limits_set(
+    State(state): State<ApiState>,
+    Path(idx): Path<TorrentIdOrHash>,
+    axum::Json(limits): axum::Json<crate::limits::LimitsConfig>,
+) -> Result<impl IntoResponse> {
+    state
+        .api
+        .api_torrent_limits_set(idx, limits)
+        .await
+        .map(axum::Json)
+}
+
+pub async fn h_torrent_file_priorities_get(
+    State(state): State<ApiState>,
+    Path(idx): Path<TorrentIdOrHash>,
+) -> Result<impl IntoResponse> {
+    state
+        .api
+        .api_torrent_file_priorities_get(idx)
+        .map(axum::Json)
+}
+
+pub async fn h_torrent_file_priorities_set(
+    State(state): State<ApiState>,
+    Path(idx): Path<TorrentIdOrHash>,
+    axum::Json(req): axum::Json<FilePrioritiesRequest>,
+) -> Result<impl IntoResponse> {
+    state
+        .api
+        .api_torrent_file_priorities_set(idx, req.order)
         .await
         .map(axum::Json)
 }

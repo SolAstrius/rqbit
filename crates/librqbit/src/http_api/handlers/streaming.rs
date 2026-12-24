@@ -155,7 +155,9 @@ pub async fn h_torrent_peek(
     const DEFAULT_TIMEOUT_MS: u64 = 60_000;
     const MAX_TIMEOUT_MS: u64 = 600_000;
     let timeout = std::time::Duration::from_millis(
-        req.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS),
+        req.timeout_ms
+            .unwrap_or(DEFAULT_TIMEOUT_MS)
+            .min(MAX_TIMEOUT_MS),
     );
     if req.ranges.is_empty() {
         return Err("no ranges requested").with_status(StatusCode::BAD_REQUEST);

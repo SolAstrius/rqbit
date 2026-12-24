@@ -42,7 +42,6 @@ use tracing::warn;
 use crate::Session;
 use crate::chunk_tracker::ChunkTracker;
 use crate::file_info::FileInfo;
-use crate::limits::LimitsConfig;
 use crate::session::TorrentId;
 use crate::spawn_utils::BlockingSpawner;
 use crate::storage::BoxStorageFactory;
@@ -121,6 +120,10 @@ pub(crate) struct ManagedTorrentLocked {
     pub(crate) finished_at: Option<u64>,
     // Arbitrary user-assigned labels (e.g. categories for download-client integrations).
     pub(crate) tags: HashSet<String>,
+    // File download order as file indices, when it has been set explicitly.
+    // None means the engine's default (by name). Held here rather than only in
+    // TorrentStateLive so it survives a pause/resume and a restart.
+    pub(crate) file_priorities: Option<Vec<usize>>,
     // Unix timestamp (seconds) after which the session may remove this torrent on its own.
     //
     // For provisional torrents: something added only to be inspected (resolve its metadata,
@@ -141,9 +144,13 @@ pub(crate) struct ManagedTorrentOptions {
     pub peer_read_write_timeout: Option<Duration>,
     pub allow_overwrite: bool,
     pub output_folder: PathBuf,
-    pub ratelimits: LimitsConfig,
     pub initial_peers: Vec<SocketAddr>,
     pub peer_limit: Option<usize>,
+    // Peer limit once the torrent has everything it selected. A seeder needs a handful of
+    // leechers, not the same fan-out a download does, and the difference is not academic:
+    // the download limit applied to a mostly-complete session had ~550 finished torrents
+    // each entitled to 128 sockets.
+    pub seeding_peer_limit: Option<usize>,
     // Max number of peer-state entries retained per torrent (live + idle). Bounds memory;
     // idle (dead/not-needed) entries are reaped down to this when exceeded.
     pub max_peer_states: Option<usize>,
@@ -244,6 +251,22 @@ pub struct ManagedTorrentShared {
 
     pub(crate) client_name_and_version: String,
 
+    /// Unix timestamp (seconds) at which this torrent was added to the session.
+    ///
+    /// Immutable, so it lives here rather than behind the lock. Set once when the
+    /// torrent is added, and carried across restarts through persistence — it
+    /// cannot be recovered afterwards, which is why it is recorded from the start
+    /// rather than derived on demand.
+    pub added_at: u64,
+
+    /// Per-torrent rate limits.
+    ///
+    /// Owned here rather than by `TorrentStateLive` so that a limit set while the
+    /// torrent is paused still applies when it goes live, and one set while live
+    /// survives a pause/resume. `Limits` swaps its governor atomically, so this is
+    /// safe to change at any time from any thread.
+    pub ratelimits: Arc<crate::limits::Limits>,
+
     /// Outstanding sparse reads (see [`peek`]). Not configuration, but it lives
     /// here because it is the one place reachable from BOTH the peer requester
     /// (which owns only `Arc<ManagedTorrentShared>`) and the API, and because a
@@ -335,6 +358,27 @@ impl ManagedTorrent {
 
     /// Unix timestamp (seconds) after which the session may remove this torrent by itself,
     /// if one was set. See [`ManagedTorrentLocked::expires_at`].
+    /// The order in which this torrent's files are downloaded, as file indices.
+    /// `None` means the default (sorted by name). See `set_file_priorities`.
+    pub fn file_priorities(&self) -> Option<Vec<usize>> {
+        self.locked.read().file_priorities.clone()
+    }
+
+    /// Set the file download order. Applies immediately when live, and is kept for
+    /// the next time the torrent goes live otherwise. Indices are validated by the
+    /// caller against the file count.
+    pub fn set_file_priorities(&self, order: Option<Vec<usize>>) -> bool {
+        let mut g = self.locked.write();
+        if g.file_priorities == order {
+            return false;
+        }
+        g.file_priorities = order.clone();
+        if let ManagedTorrentState::Live(live) = &g.state {
+            live.set_file_priorities(order);
+        }
+        true
+    }
+
     pub fn expires_at(&self) -> Option<u64> {
         self.locked.read().expires_at
     }
@@ -516,6 +560,9 @@ impl ManagedTorrent {
                     let paused = g.state.take().assert_paused();
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let live = TorrentStateLive::new(paused, tx, token.clone())?;
+                    if let Some(order) = g.file_priorities.clone() {
+                        live.set_file_priorities(Some(order));
+                    }
                     g.state = ManagedTorrentState::Live(live.clone());
                     t.state_change_notify.notify_waiters();
 

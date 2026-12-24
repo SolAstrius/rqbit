@@ -46,6 +46,9 @@ pub struct ConnectionOptions {
     // socks5://[username:password@]host:port
     // If set, all outgoing connections will go through the proxy over TCP.
     pub proxy_url: Option<String>,
+    /// Per-host overrides for the HTTP client (HTTP(S) trackers, torrent URL
+    /// fetches); see [`crate::HttpProxyRule`]. Unmatched hosts use `proxy_url`.
+    pub http_proxy_rules: Vec<crate::HttpProxyRule>,
     // TCP outgoing connections are enabled by default
     pub enable_tcp: bool,
     pub peer_opts: Option<PeerConnectionOptions>,
@@ -66,6 +69,7 @@ impl Default for ConnectionOptions {
         Self {
             enable_tcp: true,
             proxy_url: None,
+            http_proxy_rules: Vec::new(),
             peer_opts: None,
             encryption: Encryption::default(),
             experimental_utp_over_socks: false,

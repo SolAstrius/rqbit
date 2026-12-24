@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{num::NonZeroU32, path::PathBuf};
 
 use crate::{
     api::TorrentIdOrHash, bitv::BitV, bitv_factory::BitVFactory, session::TorrentId,
@@ -29,6 +29,12 @@ struct TorrentsTableRecord {
     tags: Option<Vec<String>>,
     finished_at: Option<i64>,
     expires_at: Option<i64>,
+    added_at: Option<i64>,
+    // Stored as two nullable columns rather than a composite type: null means
+    // "no limit", which is exactly what LimitsConfig's None means.
+    ratelimit_up_bps: Option<i64>,
+    ratelimit_down_bps: Option<i64>,
+    file_priorities: Option<Vec<i32>>,
 }
 
 impl TorrentsTableRecord {
@@ -47,6 +53,21 @@ impl TorrentsTableRecord {
                 tags: self.tags.unwrap_or_default().into_iter().collect(),
                 finished_at: self.finished_at.map(|v| v as u64),
                 expires_at: self.expires_at.map(|v| v as u64),
+                added_at: self.added_at.map(|v| v as u64),
+                ratelimits: match (self.ratelimit_up_bps, self.ratelimit_down_bps) {
+                    (None, None) => None,
+                    (up, down) => Some(crate::limits::LimitsConfig {
+                        upload_bps: up
+                            .and_then(|v| u32::try_from(v).ok())
+                            .and_then(NonZeroU32::new),
+                        download_bps: down
+                            .and_then(|v| u32::try_from(v).ok())
+                            .and_then(NonZeroU32::new),
+                    }),
+                },
+                file_priorities: self
+                    .file_priorities
+                    .map(|v| v.into_iter().map(|v| v as usize).collect()),
             },
         ))
     }
@@ -89,6 +110,10 @@ impl PostgresSessionStorage {
         exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS tags TEXT[]");
         exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS finished_at BIGINT");
         exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS expires_at BIGINT");
+        exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS added_at BIGINT");
+        exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS ratelimit_up_bps BIGINT");
+        exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS ratelimit_down_bps BIGINT");
+        exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS file_priorities INTEGER[]");
 
         Ok(Self { pool })
     }
@@ -111,8 +136,9 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .as_ref()
             .map(|i| i.torrent_bytes.clone())
             .unwrap_or_default();
-        let q = "INSERT INTO torrents (id, info_hash, torrent_bytes, trackers, output_folder, only_files, is_paused, tags, finished_at, expires_at)
-        VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        let limits = torrent.shared().ratelimits.get_config();
+        let q = "INSERT INTO torrents (id, info_hash, torrent_bytes, trackers, output_folder, only_files, is_paused, tags, finished_at, expires_at, added_at, ratelimit_up_bps, ratelimit_down_bps, file_priorities)
+        VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
         ON CONFLICT(id) DO NOTHING";
         sqlx::query(q)
             .bind::<i32>(id.try_into()?)
@@ -144,6 +170,14 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .bind(torrent.tags().into_iter().collect::<Vec<String>>())
             .bind(torrent.finished_at().map(|v| v as i64))
             .bind(torrent.expires_at().map(|v| v as i64))
+            .bind(torrent.shared().added_at as i64)
+            .bind(limits.upload_bps.map(|v| v.get() as i64))
+            .bind(limits.download_bps.map(|v| v.get() as i64))
+            .bind(torrent.file_priorities().map(|v| {
+                v.into_iter()
+                    .filter_map(|f| i32::try_from(f).ok())
+                    .collect::<Vec<i32>>()
+            }))
             .execute(&self.pool)
             .await
             .context("error executing INSERT INTO torrents")?;
@@ -175,8 +209,9 @@ impl SessionPersistenceStore for PostgresSessionStorage {
         id: TorrentId,
         torrent: &ManagedTorrentHandle,
     ) -> anyhow::Result<()> {
+        let limits = torrent.shared().ratelimits.get_config();
         sqlx::query(
-            "UPDATE torrents SET only_files = $1, is_paused = $2, tags = $3, finished_at = $4, expires_at = $5 WHERE id = $6",
+            "UPDATE torrents SET only_files = $1, is_paused = $2, tags = $3, finished_at = $4, expires_at = $5, ratelimit_up_bps = $6, ratelimit_down_bps = $7, file_priorities = $8 WHERE id = $9",
         )
             .bind(torrent.only_files().map(|v| {
                 v.into_iter()
@@ -187,6 +222,13 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .bind(torrent.tags().into_iter().collect::<Vec<String>>())
             .bind(torrent.finished_at().map(|v| v as i64))
             .bind(torrent.expires_at().map(|v| v as i64))
+            .bind(limits.upload_bps.map(|v| v.get() as i64))
+            .bind(limits.download_bps.map(|v| v.get() as i64))
+            .bind(torrent.file_priorities().map(|v| {
+                v.into_iter()
+                    .filter_map(|f| i32::try_from(f).ok())
+                    .collect::<Vec<i32>>()
+            }))
             .bind::<i32>(id.try_into()?)
             .execute(&self.pool)
             .await

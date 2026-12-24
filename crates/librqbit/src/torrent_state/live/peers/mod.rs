@@ -93,9 +93,10 @@ impl PeerStates {
             .filter_map(|e| {
                 let p = e.value();
                 match p.get_state() {
-                    PeerState::Dead | PeerState::NotNeeded => {
-                        Some((*e.key(), p.idle_since.unwrap_or_else(std::time::Instant::now)))
-                    }
+                    PeerState::Dead | PeerState::NotNeeded => Some((
+                        *e.key(),
+                        p.idle_since.unwrap_or_else(std::time::Instant::now),
+                    )),
                     _ => None,
                 }
             })
