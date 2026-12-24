@@ -317,14 +317,19 @@ impl TorrentStateLive {
             {
                 let state = Arc::downgrade(&state);
                 async move {
+                    // There's one of these per live torrent, so ticking more often adds up when
+                    // there are hundreds of them, mostly idle.
+                    let mut interval = tokio::time::interval(Duration::from_secs(1));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
+                        interval.tick().await;
                         let state = match state.upgrade() {
                             Some(state) => state,
                             None => return Ok(()),
                         };
                         let now = Instant::now();
-                        let stats = state.stats_snapshot();
-                        let fetched = stats.fetched_bytes;
+                        let fetched = state.stats.fetched_bytes.load(Ordering::Relaxed);
+                        let uploaded = state.stats.uploaded_bytes.load(Ordering::Relaxed);
                         let remaining = state
                             .lock_read("get_remaining_bytes")
                             .get_chunks()?
@@ -332,10 +337,7 @@ impl TorrentStateLive {
                         state
                             .down_speed_estimator
                             .add_snapshot(fetched, Some(remaining), now);
-                        state
-                            .up_speed_estimator
-                            .add_snapshot(stats.uploaded_bytes, None, now);
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        state.up_speed_estimator.add_snapshot(uploaded, None, now);
                     }
                 }
             },
