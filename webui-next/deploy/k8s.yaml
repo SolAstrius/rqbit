@@ -1,0 +1,62 @@
+# rqbit webui-next — reachable on the mesh by ClusterIP, no DNS involved.
+#
+# The mesh carries the k3s service CIDR (the Mac's default route points at
+# utun5), so a plain ClusterIP is reachable from any mesh device. No NodePort,
+# no ingress, no name.
+#
+# Reaching rqbit needs the `rqbit` NetworkPolicy to allowlist this pod — that
+# policy is a leak guard that denies by default, and an un-allowlisted pod gets
+# silently dropped rather than refused.
+#
+# Remove with:
+#   kubectl -n media delete deploy/rqbit-webui-next svc/rqbit-webui-next secret/rqbit-webui-next-auth
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rqbit-webui-next
+  namespace: media
+  labels: { app: rqbit-webui-next }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: rqbit-webui-next }
+  template:
+    metadata:
+      labels: { app: rqbit-webui-next }
+    spec:
+      imagePullSecrets:
+        - name: registry-creds
+      containers:
+        - name: nginx
+          image: registry.sol.moe/rqbit-webui-next:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8080
+          env:
+            - name: RQBIT_AUTH_HEADER
+              valueFrom:
+                secretKeyRef:
+                  name: rqbit-webui-next-auth
+                  key: header
+          readinessProbe:
+            httpGet: { path: /index.html, port: 8080 }
+            initialDelaySeconds: 2
+          resources:
+            requests: { cpu: 10m, memory: 24Mi }
+            limits: { memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rqbit-webui-next
+  namespace: media
+spec:
+  type: ClusterIP
+  selector: { app: rqbit-webui-next }
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080

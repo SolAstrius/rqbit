@@ -1,0 +1,32 @@
+server {
+    listen 8080;
+    server_name _;
+
+    # Big enough for a .torrent posted as raw bytes; archive collection torrents
+    # carry hundreds of thousands of file entries and run to several MB.
+    client_max_body_size 32m;
+
+    # --- the app ------------------------------------------------------------
+    location / {
+        root /usr/share/nginx/html;
+        try_files $uri $uri/ /index.html;
+    }
+
+    # --- rqbit's API, same origin ------------------------------------------
+    # Everything the client calls. Kept as an explicit list rather than a
+    # catch-all so an unknown path 404s here instead of being silently proxied.
+    location ~ ^/(torrents|stats|dht|stream_logs|rust_log|metrics) {
+        proxy_pass http://rqbit.media.svc.cluster.local:3030;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Authorization "${RQBIT_AUTH_HEADER}";
+
+        # Streaming a file out of a torrent is a long-lived ranged response that
+        # must not be buffered: buffering would make rqbit fetch far ahead of the
+        # player and defeat the read-head prioritisation that makes it work.
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}
