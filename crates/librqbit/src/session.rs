@@ -1249,7 +1249,7 @@ impl Session {
         ))
     }
 
-    async fn task_listener<A: Accept>(
+    pub(crate) async fn task_listener<A: Accept>(
         self: Arc<Self>,
         l: A,
         max_pending_incoming_handshake_checks: usize,

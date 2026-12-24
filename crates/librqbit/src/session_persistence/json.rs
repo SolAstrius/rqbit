@@ -1,4 +1,8 @@
-use std::{any::TypeId, collections::HashMap, path::PathBuf};
+use std::{
+    any::TypeId,
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use crate::{
     api::TorrentIdOrHash,
@@ -162,29 +166,39 @@ impl JsonSessionPersistenceStore {
 
         if write_torrent_file && !torrent_bytes.is_empty() {
             let torrent_bytes_file = self.torrent_bytes_filename(&torrent.info_hash());
-            match tokio::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&torrent_bytes_file)
-                .await
-            {
-                Ok(mut f) => {
-                    if let Err(e) = f.write_all(&torrent_bytes).await {
-                        warn!(error=?e, file=?torrent_bytes_file, "error writing torrent bytes")
-                    }
-                }
-                Err(e) => {
-                    warn!(error=?e, file=?torrent_bytes_file, "error opening torrent bytes file")
-                }
+            if let Err(e) = write_torrent_bytes(&torrent_bytes_file, &torrent_bytes).await {
+                warn!(error=?e, file=?torrent_bytes_file, "error writing torrent bytes")
             }
         }
 
-        self.db_content.write().await.torrents.insert(id, st);
-        self.flush().await?;
-
-        Ok(())
+        // Every torrent is stored again when it's reloaded on startup. Flushing rewrites the
+        // whole database, so don't do it when nothing changed.
+        {
+            let mut db = self.db_content.write().await;
+            if db.torrents.get(&id) == Some(&st) {
+                return Ok(());
+            }
+            db.torrents.insert(id, st);
+        }
+        self.flush().await
     }
+}
+
+/// Write through a temporary file, so that a crash can't leave a truncated .torrent behind.
+/// Does nothing if the file already has this content.
+async fn write_torrent_bytes(filename: &Path, content: &[u8]) -> anyhow::Result<()> {
+    if let Ok(existing) = tokio::fs::read(filename).await
+        && existing == content
+    {
+        return Ok(());
+    }
+    let tmp_filename = filename.with_extension("torrent.tmp");
+    tokio::fs::write(&tmp_filename, content)
+        .await
+        .with_context(|| format!("error writing {tmp_filename:?}"))?;
+    tokio::fs::rename(&tmp_filename, filename)
+        .await
+        .with_context(|| format!("error renaming {tmp_filename:?} to {filename:?}"))
 }
 
 #[async_trait::async_trait]

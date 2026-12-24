@@ -17,7 +17,7 @@ use crate::{
     torrent_state::ManagedTorrentHandle,
 };
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct SerializedTorrent {
     #[serde(
         serialize_with = "serialize_info_hash",
