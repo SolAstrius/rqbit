@@ -1266,10 +1266,15 @@ impl Session {
                         }
                     }
                 },
-                Some(Ok((live, checked))) = futs.next(), if !futs.is_empty() => {
-                    let (addr, kind) = (checked.addr, checked.kind);
-                    if let Err(e) = live.add_incoming_peer(checked) {
-                        warn!(?addr, ?kind, "error handing over incoming connection: {e:#}");
+                // The pattern must also match failed checks: at the pending limit accept() is
+                // disabled, and a refuted pattern would leave select! with no branches (a panic).
+                Some(res) = futs.next(), if !futs.is_empty() => {
+                    // Errors were already logged by map_err above.
+                    if let Ok((live, checked)) = res {
+                        let (addr, kind) = (checked.addr, checked.kind);
+                        if let Err(e) = live.add_incoming_peer(checked) {
+                            warn!(?addr, ?kind, "error handing over incoming connection: {e:#}");
+                        }
                     }
                 },
             }
