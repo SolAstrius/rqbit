@@ -85,6 +85,9 @@ impl Lengths {
         if total_length == 0 {
             return Err(Error::BadTorrentZeroLength);
         }
+        if piece_length == 0 {
+            return Err(Error::BadTorrentZeroPieceLength);
+        }
         let total_pieces = total_length.div_ceil(piece_length as u64) as u32;
         Ok(Self {
             piece_length,
@@ -299,6 +302,11 @@ mod tests {
 
     fn make_lengths() -> Lengths {
         Lengths::new(1174243328, 262144).unwrap()
+    }
+
+    #[test]
+    fn test_zero_piece_length_is_an_error() {
+        assert!(Lengths::new(1, 0).is_err());
     }
 
     #[test]

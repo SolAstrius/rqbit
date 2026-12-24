@@ -12,6 +12,8 @@ pub enum Error {
     BadTorrentSeparatorInName,
     #[error("torrent with 0 length is useless")]
     BadTorrentZeroLength,
+    #[error("bad torrent: piece length is 0")]
+    BadTorrentZeroPieceLength,
     #[error("invalid piece index {0}")]
     InvalidPieceIndex(u32),
     #[error("no files in torrent")]
