@@ -1249,6 +1249,19 @@ impl TorrentStateLive {
         // Wait 10 seconds before sending the first message to assure that peer will stay with us
         tokio::time::sleep(Duration::from_secs(10)).await;
 
+        let peer_ip_non_local = match this_peer_addr.ip() {
+            IpAddr::V4(a) => !a.is_loopback() && !a.is_private(),
+            IpAddr::V6(a) => !a.is_loopback() && !a.is_unique_local(),
+        };
+
+        let other_ip_is_local = |addr: &IpAddr| match addr {
+            IpAddr::V4(a) => a.is_loopback() || a.is_private(),
+            IpAddr::V6(a) => a.is_loopback() || a.is_unicast_link_local() || a.is_unique_local(),
+        };
+
+        // Don't tell remote peers about the ones on our local network.
+        let filter = |addr: &SocketAddr| !(peer_ip_non_local && other_ip_is_local(&addr.ip()));
+
         let mut interval = tokio::time::interval(PEX_MESSAGE_INTERVAL);
 
         loop {
@@ -1267,6 +1280,7 @@ impl TorrentStateLive {
                 connected.extend(
                     live_peers
                         .difference(&peer_view_of_live_peers)
+                        .filter(|a| filter(a))
                         .take(MAX_SENT_PEERS)
                         .copied(),
                 );
@@ -1279,20 +1293,6 @@ impl TorrentStateLive {
             }
 
             trace!(connected_len = connected.len(), dropped_len = dropped.len());
-
-            let peer_ip_non_local = match this_peer_addr.ip() {
-                IpAddr::V4(a) => !a.is_loopback() && !a.is_private(),
-                IpAddr::V6(a) => !a.is_loopback() && !a.is_unique_local(),
-            };
-
-            let other_ip_is_local = |addr: &IpAddr| match addr {
-                IpAddr::V4(a) => a.is_loopback() || a.is_private(),
-                IpAddr::V6(a) => {
-                    a.is_loopback() || a.is_unicast_link_local() || a.is_unique_local()
-                }
-            };
-
-            let filter = |addr: &SocketAddr| !(peer_ip_non_local && other_ip_is_local(&addr.ip()));
 
             // BEP 11 - Dont send closed if they are now in live
             // it's assured by mutual exclusion of two  above sets  if in sent_peers_live, it cannot be in addrs_live_to_sent,
@@ -1310,7 +1310,7 @@ impl TorrentStateLive {
                 for addr in &dropped {
                     peer_view_of_live_peers.remove(addr);
                 }
-                peer_view_of_live_peers.extend(connected.iter().filter(|a| filter(a)).copied());
+                peer_view_of_live_peers.extend(connected.iter().copied());
             }
         }
     }
