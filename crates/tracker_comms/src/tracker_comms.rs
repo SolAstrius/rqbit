@@ -249,6 +249,13 @@ impl TrackerResolveCache {
     }
 }
 
+/// Covers the whole request. Without it a tracker that accepts the connection and never
+/// answers would stop its announce loop for good.
+const HTTP_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Trackers may return any interval, including 0.
+const MIN_ANNOUNCE_INTERVAL_SECS: u64 = 5;
+
 /// Floor and ceiling for the retry delay after a failed UDP announce.
 const ANNOUNCE_FAILURE_MIN_RETRY: Duration = Duration::from_secs(60);
 const ANNOUNCE_FAILURE_MAX_RETRY: Duration = Duration::from_secs(1800);
@@ -427,7 +434,12 @@ impl TrackerComms {
         }
         url.set_query(Some(&queries));
 
-        let response: reqwest::Response = self.reqwest_client.get(url).send().await?;
+        let response: reqwest::Response = self
+            .reqwest_client
+            .get(url)
+            .timeout(HTTP_ANNOUNCE_TIMEOUT)
+            .send()
+            .await?;
         if !response.status().is_success() {
             anyhow::bail!("tracker responded with {:?}", response.status());
         }
@@ -451,7 +463,10 @@ impl TrackerComms {
             self.tx.send(peer).await?;
         }
         Ok(Duration::from_secs(
-            response.min_interval.unwrap_or(response.interval),
+            response
+                .min_interval
+                .unwrap_or(response.interval)
+                .max(MIN_ANNOUNCE_INTERVAL_SECS),
         ))
     }
 
@@ -570,8 +585,8 @@ impl TrackerComms {
                 for addr in response.addrs {
                     self.tx.send(addr).await.context("rx closed")?;
                 }
-                let sleep = response.interval.max(5);
-                let sleep = Duration::from_secs(sleep as u64);
+                let sleep = (response.interval as u64).max(MIN_ANNOUNCE_INTERVAL_SECS);
+                let sleep = Duration::from_secs(sleep);
                 Ok(sleep)
             }
             Err(e) => {

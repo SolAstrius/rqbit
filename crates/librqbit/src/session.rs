@@ -195,6 +195,7 @@ async fn torrent_from_url(
 ) -> anyhow::Result<ParsedTorrentFile> {
     let response = reqwest_client
         .get(url)
+        .timeout(Duration::from_secs(60))
         .send()
         .await
         .context("error downloading torrent metadata")?;
