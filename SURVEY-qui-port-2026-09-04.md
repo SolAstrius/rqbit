@@ -1,15 +1,15 @@
 # SURVEY — porting autobrr/qui onto rqbit
 
-*2026-09-04. Sources read: `~/repos/contrib/qui` @ `0f457e6`, `~/repos/own/tools/rqbit` @ `b52eb563` (+ working tree), upstream `ikatson/rqbit` @ `a499d2f2` (v9.0.1), and the live `media/flood-adapter` ConfigMap.*
+*2026-09-04. Sources read: `~/repos/_ref/qui` @ `0f457e6`, `~/repos/media/rqbit-engine-work` @ `b52eb563` (+ working tree), upstream `ikatson/rqbit` @ `a499d2f2` (v9.0.1), and the live `media/flood-adapter` ConfigMap.*
 
 ## 0. What is on disk now
 
 | Path | What | Notes |
 |---|---|---|
-| `~/repos/contrib/qui` | autobrr/qui, `--depth 50`, tip `0f457e6` (2026-09-03) | Go 1.27 backend + React frontend |
-| `~/repos/contrib/qui/vendor` | `go mod vendor`, 176 MB | Go is **not** installed on this Mac; ran it under `nix shell nixpkgs#go` (1.26.5, which auto-downloads the go1.27.0 toolchain `go.mod` pins) |
-| `~/repos/contrib/qui/vendor/github.com/autobrr/go-qbittorrent` | 8 498 lines | The authoritative statement of the qBittorrent WebAPI surface qui can reach |
-| `~/repos/own/tools/rqbit` | the live fork, tip `b52eb563` + uncommitted work | `~/repos/contrib/rqbit` is a **stale July checkout of the same fork** — ignore it |
+| `~/repos/_ref/qui` | autobrr/qui, `--depth 50`, tip `0f457e6` (2026-09-03) | Go 1.27 backend + React frontend |
+| `~/repos/_ref/qui/vendor` | `go mod vendor`, 176 MB | Go is **not** installed on this Mac; ran it under `nix shell nixpkgs#go` (1.26.5, which auto-downloads the go1.27.0 toolchain `go.mod` pins) |
+| `~/repos/_ref/qui/vendor/github.com/autobrr/go-qbittorrent` | 8 498 lines | The authoritative statement of the qBittorrent WebAPI surface qui can reach |
+| `~/repos/media/rqbit-engine-work` | the live fork, tip `b52eb563` + uncommitted work | `~/repos/media/rqbit` is a **stale July checkout of the same fork** — ignore it |
 
 ## 1. The structural fact that picks the approach
 
@@ -49,7 +49,7 @@ A useful lever for A: qui gates ~18 features on the reported **Web API version**
 
 The one-shot list read is `GET /torrents?with_stats=true` — every torrent with its full `TorrentStats` in a single call. That is the natural backing for a `sync/maindata` response.
 
-**Bug found in passing:** `TorrentAddQueryParams::expire_after_secs` and `AddTorrentOptions::expires_at` both document `POST /torrents/{id}/update_expiry` as the way to commit a provisional torrent. **That route does not exist** in the router — so today a provisional torrent cannot be committed through the HTTP API at all, only through the Rust `Session::update_expiry`. Worth fixing independently of this port.
+*(An earlier revision of this survey claimed `POST /torrents/{id}/update_expiry` was missing from the router. That was wrong — it is registered at `handlers/mod.rs:167`, and I had truncated my read of the file one line above it. Provisional torrents can be committed over HTTP normally.)*
 
 ## 3. What qui asks qBittorrent for
 
@@ -110,7 +110,6 @@ Ordered by (qui blast radius) ÷ (rqbit effort). 1–4 are worth doing whatever 
 5. **`POST /torrents/{id}/limits`** — per-torrent rate limits are already in `AddTorrentOptions::ratelimits`, with no way to change them afterwards. Pure plumbing.
 6. **`POST /torrents/{id}/set_location`** (move on disk) and **`/rename_file`** — real work, but they are baseline qBittorrent operations, ungated by version.
 7. **Uptime/activity counters per torrent** — `added_at` + `finished_at` gets most of it; `time_active`, `seeding_time` and `last_activity` need actual accounting.
-8. **`POST /torrents/{id}/update_expiry`** — the route the existing doc comments already promise (§2).
 
 Not recommended for rqbit: categories, priorities/queueing, RSS, alt-speed scheduling, super-seeding, auto-TMM. These are download-manager policy, not engine concerns; a shim (or qui itself) should own them.
 
