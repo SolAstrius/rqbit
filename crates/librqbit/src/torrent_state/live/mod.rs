@@ -704,13 +704,17 @@ impl TorrentStateLive {
                 .upgrade()
                 .ok_or(Error::SessionDestroyed)?;
 
+            // Peers we refuse to dial are marked as not needed. If left queued they could never
+            // be reaped, and would eat into max_peer_states.
             if session.ipv4_only && addr.is_ipv6() {
                 debug!(?addr, "skipping ipv6 peer (ipv4_only=true)");
+                state.peers.mark_peer_not_needed(addr);
                 continue;
             }
 
             if addr.port() == 0 {
                 debug!(?addr, "skipping peer with port 0");
+                state.peers.mark_peer_not_needed(addr);
                 continue;
             }
 
@@ -721,6 +725,7 @@ impl TorrentStateLive {
                     .blocked_outgoing
                     .fetch_add(1, Ordering::Relaxed);
                 debug!(?addr, "blocked outgoing connection (by the blacklist)");
+                state.peers.mark_peer_not_needed(addr);
                 continue;
             }
 
@@ -735,6 +740,7 @@ impl TorrentStateLive {
                     .blocked_outgoing
                     .fetch_add(1, Ordering::Relaxed);
                 debug!(?addr, "blocked outgoing connection (by the allowlist)");
+                state.peers.mark_peer_not_needed(addr);
                 continue;
             }
 
@@ -1057,10 +1063,12 @@ impl TorrentStateLive {
     }
 
     pub async fn wait_until_completed(&self) {
+        // Created before the check, so that finishing in between isn't missed.
+        let notified = self.finished_notify.notified();
         if self.is_finished() {
             return;
         }
-        self.finished_notify.notified().await;
+        notified.await;
     }
 
     pub fn pause(&self) -> anyhow::Result<TorrentStatePaused> {
@@ -1104,6 +1112,9 @@ impl TorrentStateLive {
         let mut g = self.lock_write("update_only_files");
         let pt = g.get_pieces_mut()?;
         let hns = pt.update_only_files(&self.metadata.file_infos, only_files)?;
+        // Reconnecting locks peers, and those must never be locked after the state: see the
+        // deadlock notice at the top.
+        drop(g);
         if !hns.finished() {
             self.reconnect_all_not_needed_peers();
         }
