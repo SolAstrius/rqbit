@@ -1876,15 +1876,17 @@ impl Session {
 
         if self.disable_trackers {
             trackers.clear();
-        }
-
-        if is_private && trackers.len() > 1 {
-            warn!(
-                ?info_hash,
-                "private trackers are not fully implemented, so using only the first tracker"
-            );
-            trackers.truncate(1);
-        } else if !self.disable_trackers {
+        } else if is_private {
+            // Never add the session-wide trackers here: announcing a private torrent to them
+            // would leak it.
+            if trackers.len() > 1 {
+                warn!(
+                    ?info_hash,
+                    "private trackers are not fully implemented, so using only the first tracker"
+                );
+                trackers.truncate(1);
+            }
+        } else {
             trackers.extend(self.trackers.iter().cloned());
         }
 
