@@ -465,13 +465,17 @@ impl ManagedTorrent {
                     let span = t.shared().span.clone();
                     let token = token.clone();
 
+                    // Counted before spawning: the reload checks the counter right after adding
+                    // the last torrent, when the task might not have run yet.
+                    session.pending_inits.fetch_add(1, Ordering::Relaxed);
+                    let pending_init_guard = PendingInitGuard(session.clone());
+
                     spawn_with_cancel(
                         debug_span!(parent: span.clone(), "initialize_and_start"),
                         "initialize_and_start",
                         token.clone(),
                         async move {
-                            session.pending_inits.fetch_add(1, Ordering::Relaxed);
-                            let _pending_init_guard = PendingInitGuard(session.clone());
+                            let _pending_init_guard = pending_init_guard;
                             let concurrent_init_semaphore =
                                 session.concurrent_initialize_semaphore.clone();
                             let _permit = concurrent_init_semaphore
