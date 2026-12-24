@@ -13,14 +13,15 @@ pub struct LimitsConfig {
 }
 
 struct Limit {
-    limiter: ArcSwapOption<RateLimiter>,
+    // The limiter and its burst size.
+    limiter: ArcSwapOption<(RateLimiter, NonZeroU32)>,
     current_bps: std::sync::atomic::AtomicU32,
 }
 
 impl Limit {
-    fn new_inner(bps: Option<NonZeroU32>) -> Option<Arc<RateLimiter>> {
+    fn new_inner(bps: Option<NonZeroU32>) -> Option<Arc<(RateLimiter, NonZeroU32)>> {
         let bps = bps?;
-        Some(Arc::new(RateLimiter::direct(Quota::per_second(bps))))
+        Some(Arc::new((RateLimiter::direct(Quota::per_second(bps)), bps)))
     }
 
     fn new(bps: Option<NonZeroU32>) -> Self {
@@ -33,8 +34,14 @@ impl Limit {
 
     async fn acquire(&self, size: NonZeroU32) -> crate::Result<()> {
         let lim = self.limiter.load().clone();
-        if let Some(rl) = lim.as_ref() {
-            rl.until_n_ready(size).await?;
+        if let Some((rl, burst)) = lim.as_deref() {
+            // Asking for more than the burst size at once is an error, and a chunk is larger
+            // than that when the limit is below 16 KiB/s.
+            let mut left = size.get();
+            while let Some(n) = NonZeroU32::new(left.min(burst.get())) {
+                rl.until_n_ready(n).await?;
+                left -= n.get();
+            }
         }
         Ok(())
     }
@@ -95,5 +102,26 @@ impl Limits {
             upload_bps: self.get_upload_bps(),
             download_bps: self.get_download_bps(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn chunk_larger_than_limit_is_delayed_not_rejected() {
+        let limits = Limits::new(LimitsConfig {
+            upload_bps: NonZeroU32::new(12_000),
+            download_bps: None,
+        });
+        let start = Instant::now();
+        limits
+            .prepare_for_upload(NonZeroU32::new(16_384).unwrap())
+            .await
+            .unwrap();
+        // 12000 are available at once, the rest takes ~365ms.
+        assert!(start.elapsed() >= Duration::from_millis(300));
     }
 }
