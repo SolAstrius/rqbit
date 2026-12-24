@@ -1,3 +1,4 @@
+use anyhow::Context;
 use std::{net::SocketAddr, sync::Arc};
 
 use bencode::from_bytes;
@@ -184,14 +185,18 @@ impl PeerConnectionHandler for Handler {
         trace!("{}: received message: {:?}", self.addr, msg);
 
         if let Message::Extended(ExtendedMessage::UtMetadata(UtMetadata::Data(utdata))) = msg {
-            let piece_ready = self
-                .locked
-                .write()
-                .as_mut()
-                .unwrap()
-                .record_piece(&utdata, &self.info_hash)?;
-            if piece_ready {
-                let buf = Bytes::from(self.locked.write().take().unwrap().buffer);
+            let completed = {
+                let mut g = self.locked.write();
+                // Not set before the extended handshake, or after we got everything.
+                let locked = g.as_mut().context("peer sent metadata we didn't ask for")?;
+                if locked.record_piece(&utdata, &self.info_hash)? {
+                    g.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(completed) = completed {
+                let buf = Bytes::from(completed.buffer);
                 let info = from_bytes::<TorrentMetaV1Info<ByteBuf>>(&buf)
                     .map(|i| {
                         use clone_to_owned::CloneToOwned;
@@ -260,5 +265,28 @@ impl PeerConnectionHandler for Handler {
 
     fn client_name_and_version(&self) -> &str {
         &self.client_name_and_version
+    }
+}
+
+#[cfg(test)]
+mod unsolicited_metadata_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unsolicited_metadata_is_an_error() {
+        let (writer_tx, _writer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (result_tx, _result_rx) = tokio::sync::oneshot::channel();
+        let handler = Handler {
+            addr: "127.0.0.1:1".parse().unwrap(),
+            info_hash: Id20::default(),
+            writer_tx,
+            result_tx: Mutex::new(Some(result_tx)),
+            locked: RwLock::new(None),
+            client_name_and_version: String::new(),
+        };
+        // No extended handshake was received yet.
+        let data = UtMetadataData::from_bytes(0, 1, ByteBuf(b"x"));
+        let msg = Message::Extended(ExtendedMessage::UtMetadata(UtMetadata::Data(data)));
+        assert!(handler.on_received_message(msg).await.is_err());
     }
 }
