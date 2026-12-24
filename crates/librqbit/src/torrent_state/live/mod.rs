@@ -55,7 +55,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use buffers::{ByteBuf, ByteBufOwned};
 use clone_to_owned::CloneToOwned;
 use librqbit_core::{
@@ -1305,6 +1305,31 @@ impl TorrentStateLive {
     }
 }
 
+/// Byte range of a ut_metadata piece. None if there's no such piece: the id comes from the
+/// peer, and slicing out of bounds would panic.
+fn metadata_piece_range(metadata_size: usize, piece_id: u32) -> Option<std::ops::Range<usize>> {
+    let start = (piece_id as usize).checked_mul(CHUNK_SIZE as usize)?;
+    if start >= metadata_size {
+        return None;
+    }
+    Some(start..(start + CHUNK_SIZE as usize).min(metadata_size))
+}
+
+#[cfg(test)]
+mod metadata_piece_tests {
+    use super::{CHUNK_SIZE, metadata_piece_range};
+
+    #[test]
+    fn out_of_bounds_pieces_are_rejected() {
+        let chunk = CHUNK_SIZE as usize;
+        assert_eq!(metadata_piece_range(chunk + 10, 0), Some(0..chunk));
+        assert_eq!(metadata_piece_range(chunk + 10, 1), Some(chunk..chunk + 10));
+        assert_eq!(metadata_piece_range(chunk + 10, 2), None);
+        assert_eq!(metadata_piece_range(chunk, 1), None);
+        assert_eq!(metadata_piece_range(10, u32::MAX), None);
+    }
+}
+
 struct PeerHandlerLocked {
     pub i_am_choked: bool,
 }
@@ -2355,21 +2380,12 @@ impl PeerHandler {
         if metadata_size == 0 {
             anyhow::bail!("peer requested for info metadata but we don't have it")
         }
-        let total_pieces: usize = (metadata_size as u64)
-            .div_ceil(CHUNK_SIZE as u64)
-            .try_into()?;
-
-        if piece_id as usize > total_pieces {
-            bail!("piece out of bounds")
-        }
-
-        let offset = piece_id * CHUNK_SIZE;
-        let end = (offset + CHUNK_SIZE).min(data.len().try_into()?);
+        let range = metadata_piece_range(metadata_size, piece_id).context("piece out of bounds")?;
         let total_size: u32 = data
             .len()
             .try_into()
             .context("can't send metadata: len doesn't fit into u32")?;
-        let data = data.slice(offset as usize..end as usize);
+        let data = data.slice(range);
 
         self.tx
             .send(WriterRequest::UtMetadata(UtMetadata::Data(
