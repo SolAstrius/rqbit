@@ -1569,6 +1569,15 @@ impl Session {
             webseeds.extend(extra.iter().filter_map(|u| url::Url::parse(u).ok()));
         }
 
+        // Resolving a magnet needs live peers and may never finish, so don't start if the
+        // torrent is already here. Races are caught by the check under add_lock below.
+        if metadata.is_none()
+            && !opts.list_only
+            && let Some(handle) = self.get(TorrentIdOrHash::Hash(info_hash))
+        {
+            return Ok(AddTorrentResponse::AlreadyManaged(handle.id(), handle));
+        }
+
         let private = metadata.as_ref().is_some_and(|m| m.info.info().private);
 
         let make_peer_rx = || {
