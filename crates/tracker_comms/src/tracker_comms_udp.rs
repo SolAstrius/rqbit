@@ -313,6 +313,8 @@ impl UdpTrackerClient {
                 Ok(r) => r,
                 Err(e) => {
                     warn!("error in UdpSocket::recv_from: {e:#}");
+                    // Don't spin if the error is persistent.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
             };
