@@ -1057,10 +1057,20 @@ impl Session {
                                     }
                                     st = ps.next(), if !added_all => {
                                         match st {
-                                            Some(st) => {
-                                                let (id, st) = st?;
+                                            // One unreadable record must not stop the others
+                                            // from loading.
+                                            Some(Err(e)) => {
+                                                error!("error reading persisted torrent: {e:#}");
+                                            }
+                                            Some(Ok((id, st))) => {
                                                 let span = add_torrent_span(st.info_hash());
-                                                let (add_torrent, mut opts) = st.into_add_torrent()?;
+                                                let (add_torrent, mut opts) = match st.into_add_torrent() {
+                                                    Ok(r) => r,
+                                                    Err(e) => {
+                                                        error!(id, "error restoring persisted torrent: {e:#}");
+                                                        continue;
+                                                    }
+                                                };
                                                 opts.preferred_id = Some(id);
                                                 let fut = session.add_torrent(add_torrent, Some(opts));
                                                 let fut = fut.instrument(span);
