@@ -1236,13 +1236,22 @@ impl Session {
         l: A,
         max_pending_incoming_handshake_checks: usize,
     ) -> anyhow::Result<()> {
+        const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(10);
+
         let mut futs = FuturesUnordered::new();
         let session = Arc::downgrade(&self);
         drop(self);
 
+        // Set after accept() fails, so that we don't spin on a persistent error. It's a branch
+        // of select! rather than an inline sleep so that pending checks progress meanwhile.
+        let mut accept_backoff = None;
+
         loop {
             tokio::select! {
-                r = l.accept(), if futs.len() < max_pending_incoming_handshake_checks => {
+                _ = async { tokio::time::sleep_until(accept_backoff.unwrap()).await }, if accept_backoff.is_some() => {
+                    accept_backoff = None;
+                },
+                r = l.accept(), if accept_backoff.is_none() && futs.len() < max_pending_incoming_handshake_checks => {
                     match r {
                         Ok((addr, (read, write))) => {
                             trace!("accepted connection from {addr}");
@@ -1259,10 +1268,7 @@ impl Session {
                         }
                         Err(e) => {
                             warn!("error accepting: {e:#}");
-                            // Whatever is the reason, ensure we are not stuck trying to
-                            // accept indefinitely.
-                            tokio::time::sleep(Duration::from_secs(10)).await;
-                            continue
+                            accept_backoff = Some(tokio::time::Instant::now() + ACCEPT_ERROR_BACKOFF);
                         }
                     }
                 },
