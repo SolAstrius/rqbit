@@ -8,9 +8,9 @@ use tokio::{
 };
 
 use crate::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, CreateTorrentOptions, Session,
-    SessionOptions, SessionPersistenceConfig, create_torrent, spawn_utils::BlockingSpawner,
-    tests::test_util::create_default_random_dir_with_torrents,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, CreateTorrentOptions,
+    Encryption, ListenerOptions, Session, SessionOptions, SessionPersistenceConfig, create_torrent,
+    spawn_utils::BlockingSpawner, tests::test_util::create_default_random_dir_with_torrents,
 };
 
 async fn offline_session(output: &Path, persistence: Option<&Path>) -> Arc<Session> {
@@ -53,6 +53,77 @@ async fn test_listener_survives_failed_checks_at_pending_limit() {
         assert!(!task.is_finished(), "listener died");
     }
     task.abort();
+}
+
+/// With encryption enabled (but not required) the first byte is peeked and pushed back, so the
+/// handshake arrives in at least 2 reads. The peer also doesn't support extended messages, so it
+/// must not be sent any.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_plaintext_incoming_peer_with_encryption_enabled() {
+    let files = create_default_random_dir_with_torrents(1, 1000, None);
+    let torrent = create_torrent(
+        files.path(),
+        CreateTorrentOptions::default(),
+        &BlockingSpawner::new(1),
+    )
+    .await
+    .unwrap();
+    let session = Session::new_with_opts(
+        files.path().to_owned(),
+        SessionOptions {
+            disable_dht: true,
+            disable_trackers: true,
+            disable_local_service_discovery: true,
+            listen: Some(ListenerOptions {
+                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                ..Default::default()
+            }),
+            connect: Some(ConnectionOptions {
+                encryption: Encryption::Enabled,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    session
+        .add_torrent(
+            AddTorrent::from_bytes(torrent.as_bytes().unwrap()),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                output_folder: Some(files.path().to_str().unwrap().to_owned()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_handle()
+        .unwrap()
+        .wait_until_initialized()
+        .await
+        .unwrap();
+
+    let mut handshake = [0u8; 68];
+    handshake[0] = 19;
+    handshake[1..20].copy_from_slice(b"BitTorrent protocol");
+    handshake[28..48].copy_from_slice(&torrent.info_hash().0);
+    handshake[48..68].copy_from_slice(b"-XX0000-abcdefghijkl");
+
+    let mut stream = TcpStream::connect(session.listen_addr().unwrap())
+        .await
+        .unwrap();
+    stream.write_all(&handshake).await.unwrap();
+
+    // Handshake, then the length and the id of the first message.
+    let mut reply = [0u8; 68 + 5];
+    timeout(Duration::from_secs(5), stream.read_exact(&mut reply))
+        .await
+        .expect("timeout")
+        .expect("peer was rejected");
+    assert_eq!(&reply[28..48], &torrent.info_hash().0);
+    const MSGID_BITFIELD: u8 = 5;
+    assert_eq!(reply[72], MSGID_BITFIELD);
 }
 
 #[tokio::test(flavor = "multi_thread")]

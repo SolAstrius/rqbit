@@ -54,17 +54,24 @@ impl ReadBuf {
         conn: &mut BoxAsyncReadVectored,
         timeout: Duration,
     ) -> Result<Handshake> {
-        self.len = with_timeout(
-            "reading",
-            timeout,
-            conn.read(&mut *self.buf).map_err(Error::ReadHandshake),
-        )
+        // The handshake may arrive in several reads. The timeout covers all of them.
+        let (h, size) = with_timeout("reading", timeout, async {
+            loop {
+                let size = conn
+                    .read(&mut self.buf[self.len..])
+                    .await
+                    .map_err(Error::ReadHandshake)?;
+                if size == 0 {
+                    return Err(Error::PeerDisconnectedReadingHandshake);
+                }
+                self.len += size;
+                match Handshake::deserialize(&self.buf[..self.len]) {
+                    Err(MessageDeserializeError::NotEnoughData(..)) => continue,
+                    r => return r.map_err(Error::DeserializeHandshake),
+                }
+            }
+        })
         .await?;
-        if self.len == 0 {
-            return Err(Error::PeerDisconnectedReadingHandshake);
-        }
-        let (h, size) =
-            Handshake::deserialize(&self.buf[..self.len]).map_err(Error::DeserializeHandshake)?;
         self.advance(size);
         Ok(h)
     }
