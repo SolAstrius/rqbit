@@ -13,7 +13,12 @@ pub struct BencodeDeserializer<'de> {
     field_context: ErrorContext<'de>,
     field_context_did_not_fit: u8,
     parsing_key: bool,
+    depth: u8,
 }
+
+/// How deeply lists and dicts may be nested. Parsing is recursive and the input comes from the
+/// network, so without a limit a small message could overflow the stack.
+const MAX_DEPTH: u8 = 100;
 
 impl<'de> BencodeDeserializer<'de> {
     pub fn new_from_buf(buf: &'de [u8]) -> BencodeDeserializer<'de> {
@@ -22,7 +27,18 @@ impl<'de> BencodeDeserializer<'de> {
             field_context: Default::default(),
             field_context_did_not_fit: 0,
             parsing_key: false,
+            depth: 0,
         }
+    }
+
+    fn nested<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R, Error>) -> Result<R, Error> {
+        if self.depth >= MAX_DEPTH {
+            return Err(Error::TooDeep);
+        }
+        self.depth += 1;
+        let r = f(self);
+        self.depth -= 1;
+        r
     }
 
     pub fn into_remaining(self) -> &'de [u8] {
@@ -122,6 +138,8 @@ pub enum Error {
     InvalidUtf8,
     #[error("eof")]
     Eof,
+    #[error("too many nested lists or dicts")]
+    TooDeep,
 }
 
 type ErrorContext<'de> = ArrayVec<ByteBuf<'de>, 4>;
@@ -359,7 +377,7 @@ impl<'de> serde::de::Deserializer<'de> for &mut BencodeDeserializer<'de> {
         V: serde::de::Visitor<'de>,
     {
         self.parse_first_byte(b'l', Error::InvalidValue)?;
-        visitor.visit_seq(SeqAccess { de: self })
+        self.nested(|de| visitor.visit_seq(SeqAccess { de }))
     }
 
     fn deserialize_tuple<V>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error>
@@ -386,7 +404,7 @@ impl<'de> serde::de::Deserializer<'de> for &mut BencodeDeserializer<'de> {
         V: serde::de::Visitor<'de>,
     {
         self.parse_first_byte(b'd', Error::InvalidValue)?;
-        visitor.visit_map(MapAccess { de: self })
+        self.nested(|de| visitor.visit_map(MapAccess { de }))
     }
 
     fn deserialize_struct<V>(
@@ -770,5 +788,32 @@ mod tests {
                 values: vec![ByteBuf(b"hello"), ByteBuf(b"world")]
             }
         );
+    }
+
+    #[test]
+    fn test_nesting_is_limited() {
+        #[derive(Deserialize, Debug)]
+        struct S {}
+
+        // As much as fits into a UDP packet, on a stack the size of a tokio worker's.
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                for nested in ["l", "d1:a"] {
+                    let mut buf = b"d1:x".to_vec();
+                    while buf.len() < 65000 {
+                        buf.extend_from_slice(nested.as_bytes());
+                    }
+                    assert!(from_bytes::<S>(&buf).is_err());
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        let mut ok = b"d1:x".to_vec();
+        ok.extend(std::iter::repeat_n(b'l', 50));
+        ok.extend(std::iter::repeat_n(b'e', 51));
+        from_bytes::<S>(&ok).unwrap();
     }
 }
