@@ -1169,8 +1169,10 @@ impl TorrentStateLive {
             .file_infos
             .iter()
             .enumerate()
-            .skip_while(|(_, fi)| !fi.piece_range.contains(&id.get()))
-            .take_while(|(_, fi)| fi.piece_range.contains(&id.get()))
+            .skip_while(|(_, fi)| fi.piece_range.end <= id.get())
+            .take_while(|(_, fi)| fi.piece_range.start <= id.get())
+            // An empty file has no pieces, but the ones after it may share this one.
+            .filter(|(_, fi)| fi.piece_range.contains(&id.get()))
         {
             let _remaining = pieces.update_file_have_on_piece_completed(id, idx, file_info);
         }
